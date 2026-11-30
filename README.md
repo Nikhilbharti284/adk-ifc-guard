@@ -2,12 +2,12 @@
 
 Zero-dependency, deterministic Information-Flow Control (IFC) taint-tracking firewall for Google ADK, A2A sub-agent handoffs, and Google Antigravity CLI (agy).
 
+
 [
 
 ![tests](https://img.shields.io/badge/tests-20%20passed-brightgreen)
 
 ](#run-tests)
-
 ## The problem
 
 If an agent reads untrusted content (web page, email, MCP tool output) and delegates to a sub-agent, the sub-agent may not know that content was untrusted. It could then run a sensitive tool (deploy, bash, email, payments) on behalf of an attacker's hidden instructions.
