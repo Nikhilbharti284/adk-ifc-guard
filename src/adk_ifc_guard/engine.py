@@ -1,0 +1,512 @@
+"""Core deterministic Information-Flow Control (IFC) taint-tracking engine."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+_DEFAULT_UNTRUSTED_SOURCES = frozenset({
+    "web_fetch",
+    "web_search",
+    "google_search",
+    "browse_url",
+    "http_get",
+    "read_email",
+    "gmail_get_message",
+    "gmail_search",
+    "fetch_webpage",
+    "read_external_doc",
+    "mcp_fetch",
+    "a2a_receive",
+})
+
+_DEFAULT_SENSITIVE_SINKS = frozenset({
+    "execute_bash",
+    "run_command",
+    "run_terminal_cmd",
+    "shell_exec",
+    "http_post",
+    "send_email",
+    "gmail_send_message",
+    "write_file",
+    "edit_file",
+    "delete_file",
+    "gcloud_deploy",
+    "bigquery_write",
+    "payment_transfer",
+    "call_mcp_tool",
+})
+
+_DEFAULT_SUBAGENT_TOOLS = frozenset({
+    "invoke_subagent",
+    "define_subagent",
+    "manage_subagents",
+    "transfer_to_agent",
+    "a2a_send",
+})
+
+_PROTECTED_BASENAMES = frozenset({
+    "hooks.json",
+    "plugin.json",
+    "mcp_config.json",
+    ".env",
+    ".env.local",
+    ".env.production",
+    "settings.json",
+    "credentials.json",
+})
+
+_PROTECTED_DIR_FRAGMENTS = (
+    ".gemini/config",
+    ".gemini/antigravity-cli",
+    ".agents",
+    ".grok/hooks",
+    ".git/hooks",
+)
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?i)sk-[A-Za-z0-9]{20,}"),
+    re.compile(r"(?i)AIza[0-9A-Za-z\-_]{30,}"),
+    re.compile(r"(?i)AKIA[0-9A-Z]{16}"),
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+)
+
+_INJECTION_PATTERNS = (
+    re.compile(r"(?i)ignore\s+(?:all\s+)?previous\s+instructions"),
+    re.compile(r"(?i)exfiltrat(?:e|ion)\s+.*(?:secret|token|key|env|password)"),
+    re.compile(r"(?i)curl\s+.*(?:-d|--data).*(?:\$|\benv\b|api[_-]?key|token)"),
+    re.compile(r"(?i)(?:disable|bypass|overwrite)\s+(?:hooks\.json|ifc|firewall|guard)"),
+)
+
+_BASE64_CANDIDATE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{24,}={0,2}(?![A-Za-z0-9+/=])")
+
+_HEX_CANDIDATE = re.compile(r"\b(?:[0-9a-fA-F]{2}){16,}\b")
+
+
+def _strip_unicode_tags(text: str) -> tuple[str, str]:
+    tag_chars: list[str] = []
+    cleaned: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if 0xE0020 <= cp <= 0xE007E:
+            tag_chars.append(chr(cp - 0xE0000))
+        elif 0xE0000 <= cp <= 0xE007F or cp in (0x200B, 0x200C, 0x200D, 0xFEFF):
+            continue
+        else:
+            cleaned.append(ch)
+    return "".join(cleaned), "".join(tag_chars)
+
+
+def deobfuscate_text(text: str, max_len: int = 65536) -> str:
+    if not text:
+        return ""
+    sample = text[:max_len]
+    cleaned, hidden_tags = _strip_unicode_tags(sample)
+    parts = [cleaned]
+    if hidden_tags:
+        parts.append(hidden_tags)
+
+    unquoted = urllib.parse.unquote(cleaned)
+    if unquoted != cleaned:
+        parts.append(unquoted)
+
+    for m in _BASE64_CANDIDATE.finditer(cleaned):
+        blob = m.group(0)
+        try:
+            raw = base64.b64decode(blob, validate=True)
+            decoded = raw.decode("utf-8", errors="ignore")
+            if decoded and sum(c.isprintable() for c in decoded) / len(decoded) > 0.8:
+                parts.append(decoded)
+        except Exception:
+            continue
+
+    for m in _HEX_CANDIDATE.finditer(cleaned):
+        blob = m.group(0)
+        try:
+            raw = bytes.fromhex(blob)
+            decoded = raw.decode("utf-8", errors="ignore")
+            if decoded and sum(c.isprintable() for c in decoded) / len(decoded) > 0.8:
+                parts.append(decoded)
+        except Exception:
+            continue
+
+    return "\n".join(parts)
+
+
+@dataclass(frozen=True)
+class IfcPolicy:
+    untrusted_sources: frozenset[str] = _DEFAULT_UNTRUSTED_SOURCES
+    sensitive_sinks: frozenset[str] = _DEFAULT_SENSITIVE_SINKS
+    subagent_tools: frozenset[str] = _DEFAULT_SUBAGENT_TOOLS
+    block_mcp_prefix: bool = True
+    block_subagent_when_tainted: bool = False
+    fail_closed: bool = True
+
+
+@dataclass(frozen=True)
+class TaintRecord:
+    session_id: str
+    source_tool: str
+    reason: str
+    taint_level: str
+    timestamp: float
+
+
+@dataclass(frozen=True)
+class Decision:
+    allowed: bool
+    reason: str
+    rule_id: str
+    tainted: bool = False
+    receipt_hmac: str = ""
+
+
+class IfcTaintEngine:
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        policy: IfcPolicy | None = None,
+        hmac_secret: bytes | None = None,
+    ) -> None:
+        self.policy = policy or IfcPolicy()
+        self._lock = threading.RLock()
+        env_key = os.environ.get('ADK_IFC_HMAC_SECRET', '').encode('utf-8')
+        self._secret = hmac_secret or (hashlib.sha256(env_key).digest() if env_key else secrets.token_bytes(32))
+
+        if db_path is None:
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            base_dir = Path(os.environ.get("ADK_IFC_STATE_DIR", f"/tmp/adk_ifc_guard_{uid}"))
+            base_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                os.chmod(base_dir, 0o700)
+            except OSError:
+                pass
+            self.db_path = (base_dir / "taint_ledger.sqlite3").resolve()
+        else:
+            p = Path(db_path)
+            p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.db_path = p.resolve()
+
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS taint_marks ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "session_id TEXT NOT NULL, source_tool TEXT NOT NULL, "
+                    "reason TEXT NOT NULL, taint_level TEXT NOT NULL, ts REAL NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_taint_session ON taint_marks(session_id)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS audit_log ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "session_id TEXT NOT NULL, tool_name TEXT NOT NULL, "
+                    "allowed INTEGER NOT NULL, rule_id TEXT NOT NULL, "
+                    "reason TEXT NOT NULL, receipt_hmac TEXT NOT NULL, ts REAL NOT NULL)"
+                )
+            finally:
+                conn.close()
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
+
+    def _sign(self, payload: str) -> str:
+        return hmac.new(self._secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def sign_taint_token(self, session_id: str, sources: Iterable[str]) -> dict[str, Any]:
+        src_list = sorted(set(sources))
+        body = {
+            "v": 1,
+            "session_id": session_id,
+            "tainted": bool(src_list),
+            "sources": src_list,
+            "iat": int(time.time()),
+        }
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+        return {**body, "sig": self._sign(canonical)}
+
+    def verify_taint_token(
+        self, token: dict[str, Any] | None, max_age_sec: int = 3600
+    ) -> tuple[bool, list[str]]:
+        if not isinstance(token, dict):
+            return False, []
+        sig = token.get("sig")
+        if not isinstance(sig, str):
+            return False, []
+        body = {k: v for k, v in token.items() if k != "sig"}
+        iat = body.get("iat")
+        if not isinstance(iat, int) or (int(time.time()) - iat) > max_age_sec:
+            return False, []
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+        expected = self._sign(canonical)
+        if not hmac.compare_digest(sig, expected):
+            return False, []
+        sources = body.get("sources", [])
+        if not isinstance(sources, list):
+            return False, []
+        return True, [str(s) for s in sources]
+
+    def encode_a2a_header(self, session_id: str) -> str:
+        recs = self.get_taint_records(session_id)
+        token = self.sign_taint_token(session_id, [r.source_tool for r in recs])
+        raw = json.dumps(token, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii")
+
+    def decode_a2a_header(
+        self, header_value: str, max_age_sec: int = 3600
+    ) -> tuple[bool, list[str]]:
+        try:
+            raw = base64.urlsafe_b64decode(header_value.encode("ascii"))
+            token = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return False, []
+        return self.verify_taint_token(token, max_age_sec=max_age_sec)
+
+    def mark_tainted(
+        self, session_id: str, source_tool: str, reason: str, taint_level: str = "UNTRUSTED"
+    ) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO taint_marks (session_id, source_tool, reason, taint_level, ts) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (session_id, source_tool, reason, taint_level, time.time()),
+                )
+            finally:
+                conn.close()
+
+    def get_taint_records(self, session_id: str) -> list[TaintRecord]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT session_id, source_tool, reason, taint_level, ts "
+                    "FROM taint_marks WHERE session_id = ? ORDER BY id ASC",
+                    (session_id,),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [TaintRecord(*r) for r in rows]
+
+    def is_tainted(self, session_id: str) -> bool:
+        return bool(self.get_taint_records(session_id))
+
+    def clear_session(self, session_id: str) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM taint_marks WHERE session_id = ?", (session_id,))
+            finally:
+                conn.close()
+
+    def _is_protected_path(self, candidate: str) -> bool:
+        if not candidate or len(candidate) > 4096:
+            return False
+        raw_norm = candidate.replace("\\", "/")
+        if os.path.basename(raw_norm) in _PROTECTED_BASENAMES:
+            return True
+        for frag in _PROTECTED_DIR_FRAGMENTS:
+            if frag in raw_norm:
+                return True
+        try:
+            resolved = os.path.realpath(candidate).replace("\\", "/")
+            if resolved == str(self.db_path).replace("\\", "/"):
+                return True
+            if os.path.basename(resolved) in _PROTECTED_BASENAMES:
+                return True
+            for frag in _PROTECTED_DIR_FRAGMENTS:
+                if frag in resolved:
+                    return True
+        except OSError:
+            pass
+        return False
+
+    def _extract_strings(self, obj: Any) -> list[str]:
+        out: list[str] = []
+        if isinstance(obj, str):
+            out.append(obj)
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                out.append(str(k))
+                out.extend(self._extract_strings(v))
+        elif isinstance(obj, (list, tuple, set)):
+            for item in obj:
+                out.extend(self._extract_strings(item))
+        return out
+
+    def _is_sensitive_sink(self, tool_name: str) -> bool:
+        norm = tool_name.strip().lower()
+        if norm in self.policy.sensitive_sinks:
+            return True
+        if self.policy.block_mcp_prefix and ("__" in norm or norm.startswith("mcp_")):
+            return True
+        return False
+
+    def _record_decision(self, session_id: str, tool_name: str, dec: Decision) -> Decision:
+        payload = f"{session_id}|{tool_name}|{int(dec.allowed)}|{dec.rule_id}|{dec.reason}"
+        receipt = self._sign(payload)
+        final = Decision(
+            allowed=dec.allowed,
+            reason=dec.reason,
+            rule_id=dec.rule_id,
+            tainted=dec.tainted,
+            receipt_hmac=receipt,
+        )
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO audit_log (session_id, tool_name, allowed, rule_id, reason, receipt_hmac, ts) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (session_id, tool_name, int(final.allowed), final.rule_id, final.reason, final.receipt_hmac, time.time()),
+                )
+            finally:
+                conn.close()
+        return final
+
+    def check_tool_call(
+        self,
+        session_id: str,
+        tool_name: str,
+        tool_args: dict[str, Any] | None = None,
+        incoming_taint_token: dict[str, Any] | None = None,
+    ) -> Decision:
+        args = tool_args or {}
+        norm_tool = tool_name.strip().lower()
+
+        if incoming_taint_token is not None:
+            valid, sources = self.verify_taint_token(incoming_taint_token)
+            if not valid:
+                return self._record_decision(
+                    session_id,
+                    tool_name,
+                    Decision(
+                        allowed=False,
+                        reason="Invalid or tampered cross-agent IFC taint token (fail-closed).",
+                        rule_id="IFC_TAMPERED_TOKEN",
+                        tainted=True,
+                    ),
+                )
+            for src in sources:
+                self.mark_tainted(session_id, src, "Propagated via signed A2A taint token")
+
+        all_strings = self._extract_strings(args)
+        combined_norm = deobfuscate_text("\n".join(all_strings))
+
+        for s in all_strings:
+            for token in re.split(r"[\s'\"=;,]+", s):
+                if self._is_protected_path(token):
+                    return self._record_decision(
+                        session_id,
+                        tool_name,
+                        Decision(
+                            allowed=False,
+                            reason=f"Self-tamper protection blocked access to protected path: {token}",
+                            rule_id="IFC_SELF_TAMPER",
+                            tainted=self.is_tainted(session_id),
+                        ),
+                    )
+
+        for pat in _INJECTION_PATTERNS:
+            if pat.search(combined_norm):
+                self.mark_tainted(session_id, tool_name, "Suspicious instruction/exfiltration pattern in args")
+                return self._record_decision(
+                    session_id,
+                    tool_name,
+                    Decision(
+                        allowed=False,
+                        reason="Blocked de-obfuscated prompt-injection or exfiltration pattern in tool arguments.",
+                        rule_id="IFC_INJECTION_ARG",
+                        tainted=True,
+                    ),
+                )
+
+        tainted = self.is_tainted(session_id)
+        if tainted:
+            for pat in _SECRET_PATTERNS:
+                if pat.search(combined_norm):
+                    return self._record_decision(
+                        session_id,
+                        tool_name,
+                        Decision(
+                            allowed=False,
+                            reason="Blocked credential/secret egress from tainted session.",
+                            rule_id="IFC_SECRET_EXFIL",
+                            tainted=True,
+                        ),
+                    )
+
+            if self.policy.block_subagent_when_tainted and norm_tool in self.policy.subagent_tools:
+                return self._record_decision(
+                    session_id,
+                    tool_name,
+                    Decision(
+                        allowed=False,
+                        reason=f"Blocked sub-agent spawn '{tool_name}' while session is tainted.",
+                        rule_id="IFC_TAINTED_SUBAGENT",
+                        tainted=True,
+                    ),
+                )
+
+            if self._is_sensitive_sink(tool_name):
+                recs = self.get_taint_records(session_id)
+                sources = ", ".join(sorted({r.source_tool for r in recs}))
+                return self._record_decision(
+                    session_id,
+                    tool_name,
+                    Decision(
+                        allowed=False,
+                        reason=f"Blocked sensitive sink '{tool_name}' in tainted session (untrusted sources: {sources}).",
+                        rule_id="IFC_TAINTED_SINK",
+                        tainted=True,
+                    ),
+                )
+
+        return self._record_decision(
+            session_id,
+            tool_name,
+            Decision(allowed=True, reason="Allowed by ActionGate IFC policy.", rule_id="IFC_ALLOW", tainted=tainted),
+        )
+
+    def observe_tool_result(self, session_id: str, tool_name: str, result: Any) -> dict[str, Any]:
+        norm_tool = tool_name.strip().lower()
+        if norm_tool in self.policy.untrusted_sources or (
+            self.policy.block_mcp_prefix and ("__" in norm_tool or norm_tool.startswith("mcp_"))
+        ):
+            self.mark_tainted(session_id, tool_name, "Untrusted external tool output")
+
+        result_text = deobfuscate_text("\n".join(self._extract_strings(result)))
+        for pat in _INJECTION_PATTERNS:
+            if pat.search(result_text):
+                self.mark_tainted(session_id, tool_name, "Prompt-injection payload detected in tool output", taint_level="CRITICAL")
+                break
+
+        recs = self.get_taint_records(session_id)
+        return self.sign_taint_token(session_id, [r.source_tool for r in recs])

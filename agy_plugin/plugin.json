@@ -1,0 +1,8 @@
+{
+  "name": "adk-ifc-guard",
+  "version": "0.2.0",
+  "description": "Zero-dependency deterministic IFC taint-tracking firewall for Google Antigravity CLI (agy) and Google ADK.",
+  "author": "Nikhil Bharti",
+  "license": "MIT",
+  "hooks": "./hooks.json"
+}
