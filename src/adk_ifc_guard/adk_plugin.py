@@ -1,10 +1,10 @@
-"""Google ADK (google/adk-python) BasePlugin adapter with monotonic state verification and post-block response guard."""
+"""Google ADK (google/adk-python) BasePlugin adapter with real State/AgentTool handoff, SQLite-backed monotonic verification, and post-block response guard."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from .engine import Decision, IfcPolicy, IfcTaintEngine
+from .engine import BlockedReceipt, Decision, IfcPolicy, IfcTaintEngine
 
 try:
     from google.adk.plugins.base_plugin import BasePlugin as _AdkBasePlugin
@@ -13,8 +13,21 @@ except ImportError:
         def __init__(self, name: str) -> None:
             self.name = name
 
+try:
+    from google.adk.models.llm_response import LlmResponse as _AdkLlmResponse
+    from google.genai import types as _genai_types
+except ImportError:
+    _AdkLlmResponse = None
+    _genai_types = None
 
-TAINT_STATE_KEY = "temp:_adk_ifc_taint"
+
+# Note: ADK 2.15.1 AgentTool strips keys starting with '_adk' or 'temp:_adk',
+# while forwarding other 'temp:' keys into the nested child run via state_delta.
+TAINT_STATE_KEY = "temp:ifc_guard_taint"
+
+
+def _is_state_mapping(state: Any) -> bool:
+    return state is not None and hasattr(state, "get") and hasattr(state, "__setitem__")
 
 
 class AdkIfcGuardPlugin(_AdkBasePlugin):
@@ -28,78 +41,157 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         super().__init__(name=name)
         self.engine = engine or IfcTaintEngine(policy=policy)
         self.clear_on_run_end = clear_on_run_end
-        # Monotonic append-only watermark per shared state dict id: prevents
-        # rogue tools or sub-agents from clearing or shrinking TAINT_STATE_KEY.
-        self._state_watermarks: dict[int, set[str]] = {}
-        self._state_seq: dict[int, int] = {}
+
+    @staticmethod
+    def _resolve_identity(ctx: Any) -> tuple[str, str, str]:
+        """Return (stable_session_key, invocation_id, handoff_scope) from an ADK context.
+
+        - stable_session_key: 'app_name:user_id:session_id' when ADK session metadata is
+          available (persists taint across turns for the same user/session while isolating
+          independent users and sessions); falls back to session_id or invocation_id.
+        - invocation_id: current run invocation id (distinguishes same-invocation state
+          deletion from legitimate cross-turn temp: key clearing).
+        - handoff_scope: 'app_name:user_id' when available, binding child handoff tokens
+          to the authorized app/user boundary.
+        """
+        inv_ctx = getattr(ctx, "_invocation_context", None)
+        session = getattr(ctx, "session", None) or (
+            getattr(inv_ctx, "session", None) if inv_ctx is not None else None
+        )
+        app_name = (
+            getattr(inv_ctx, "app_name", None)
+            or (getattr(session, "app_name", None) if session is not None else None)
+            or ""
+        )
+        user_id = (
+            getattr(inv_ctx, "user_id", None)
+            or (getattr(session, "user_id", None) if session is not None else None)
+            or ""
+        )
+        session_id = (
+            (getattr(session, "id", None) if session is not None else None)
+            or getattr(ctx, "session_id", None)
+            or ""
+        )
+        invocation_id = (
+            getattr(ctx, "invocation_id", None)
+            or (getattr(inv_ctx, "invocation_id", None) if inv_ctx is not None else None)
+            or ""
+        )
+
+        scope = f"{app_name}:{user_id}" if (app_name or user_id) else ""
+        if session_id:
+            stable_key = f"{scope}:{session_id}" if scope else str(session_id)
+        elif invocation_id:
+            stable_key = f"{scope}:{invocation_id}" if scope else str(invocation_id)
+        else:
+            stable_key = "default-adk-session"
+        return stable_key, str(invocation_id), scope
 
     @staticmethod
     def _resolve_session_id(ctx: Any) -> str:
-        for attr in ("invocation_id", "session_id"):
-            val = getattr(ctx, attr, None)
-            if isinstance(val, str) and val:
-                return val
-        session = getattr(ctx, "session", None)
-        sid = getattr(session, "id", None) if session is not None else None
-        if isinstance(sid, str) and sid:
-            return sid
-        return "default-adk-session"
+        return AdkIfcGuardPlugin._resolve_identity(ctx)[0]
 
     def _verify_and_sync_state(
-        self, session_id: str, state: dict[str, Any] | None
-    ) -> tuple[bool, dict[str, Any] | None, str]:
-        """Verify TAINT_STATE_KEY HMAC on every read and enforce monotonic append-only semantics."""
-        if not isinstance(state, dict):
-            return True, None, ""
+        self,
+        session_id: str,
+        invocation_id: str,
+        scope: str,
+        state: Any,
+    ) -> tuple[bool, dict[str, Any] | None, str, str]:
+        """Verify TAINT_STATE_KEY HMAC on every read against trusted SQLite storage.
 
-        state_id = id(state)
-        prior_sources = self._state_watermarks.get(state_id, set())
+        Returns (ok, incoming_token, rule_id, reason).
+        """
+        if not _is_state_mapping(state):
+            return True, None, "", ""
+
+        existing_sources = {r.source_tool for r in self.engine.get_taint_records(session_id)}
+        max_seq, issued_inv = self.engine.get_session_state_meta(session_id)
         raw_token = state.get(TAINT_STATE_KEY)
 
         if raw_token is None:
-            if prior_sources:
-                # A tool or sub-agent deleted or cleared the taint key mid-session.
-                for src in sorted(prior_sources):
-                    self.engine.mark_tainted(session_id, src, "Restored after state taint-key deletion")
-                restored_seq = self._state_seq.get(state_id, 0) + 1
-                self._state_seq[state_id] = restored_seq
+            if existing_sources:
+                same_invocation = bool(invocation_id and issued_inv and issued_inv == invocation_id)
+                if same_invocation:
+                    # Key was written in this invocation and then deleted or cleared.
+                    next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
+                    state[TAINT_STATE_KEY] = self.engine.sign_taint_token(
+                        session_id, existing_sources, seq=next_seq, scope=scope
+                    )
+                    return (
+                        False,
+                        None,
+                        "IFC_STATE_TAMPER",
+                        "Detected deletion or clearing of signed IFC taint state (fail-closed).",
+                    )
+                # Legitimate new turn in the same session: ADK clears temp: keys between turns,
+                # so SQLite preserves taint and we re-hydrate the temp transport key.
+                next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
+                hydrated = self.engine.sign_taint_token(
+                    session_id, existing_sources, seq=next_seq, scope=scope
+                )
+                state[TAINT_STATE_KEY] = hydrated
+                return True, hydrated, "", ""
+            return True, None, "", ""
+
+        verified = self.engine.verify_taint_token_full(raw_token)
+        if not verified.valid:
+            return (
+                False,
+                None,
+                "IFC_TAMPERED_TOKEN",
+                "Invalid or tampered IFC taint token in session state (fail-closed).",
+            )
+
+        # Enforce authorized handoff scope across users / apps.
+        if verified.scope and scope and verified.scope != scope:
+            return (
+                False,
+                None,
+                "IFC_SCOPE_MISMATCH",
+                "Rejected IFC taint token from unauthorized app/user scope (fail-closed).",
+            )
+
+        token_set = set(verified.sources)
+        same_session = (verified.session_id == session_id) or (not verified.session_id)
+
+        if same_session:
+            # Check for source erasure or sequence rollback (including stale tokens with unchanged sources).
+            erased_sources = bool(existing_sources and not existing_sources.issubset(token_set))
+            rolled_back_seq = bool(max_seq > 0 and verified.seq < max_seq)
+            if erased_sources or rolled_back_seq:
+                merged = existing_sources | token_set
+                for src in sorted(merged - existing_sources):
+                    self.engine.mark_tainted(session_id, src, "Preserved during tamper recovery")
+                next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
                 state[TAINT_STATE_KEY] = self.engine.sign_taint_token(
-                    session_id, prior_sources, seq=restored_seq
+                    session_id, merged, seq=next_seq, scope=scope
                 )
                 return (
                     False,
                     None,
-                    "Detected deletion or clearing of signed IFC taint state (fail-closed).",
+                    "IFC_STATE_TAMPER",
+                    "Detected non-monotonic rollback or stale replay of signed IFC taint state (fail-closed).",
                 )
-            return True, None, ""
+            # Repeated reads of the current token (verified.seq == max_seq) succeed cleanly.
+            return True, raw_token, "", ""
 
-        valid, token_sources = self.engine.verify_taint_token(raw_token)
-        if not valid:
-            return (
-                False,
-                raw_token,
-                "Invalid or tampered IFC taint token in session state (fail-closed).",
-            )
-
-        token_set = set(token_sources)
-        if prior_sources and not prior_sources.issubset(token_set):
-            # Token was validly signed earlier but replaced with a smaller/older subset.
-            merged = prior_sources | token_set
-            self._state_watermarks[state_id] = merged
-            restored_seq = self._state_seq.get(state_id, 0) + 1
-            self._state_seq[state_id] = restored_seq
-            state[TAINT_STATE_KEY] = self.engine.sign_taint_token(
-                session_id, merged, seq=restored_seq
-            )
-            return (
-                False,
-                None,
-                "Detected non-monotonic rollback of signed IFC taint state (fail-closed).",
-            )
-
+        # Authorized cross-session child handoff (e.g., AgentTool nested child session under same scope).
         if token_set:
-            self._state_watermarks[state_id] = prior_sources | token_set
-        return True, raw_token, ""
+            for src in sorted(token_set - existing_sources):
+                self.engine.mark_tainted(
+                    session_id, src, f"Propagated via authorized handoff from {verified.session_id}"
+                )
+            merged = existing_sources | token_set
+            next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
+            child_token = self.engine.sign_taint_token(
+                session_id, merged, seq=next_seq, scope=scope
+            )
+            state[TAINT_STATE_KEY] = child_token
+            return True, child_token, "", ""
+
+        return True, raw_token, "", ""
 
     @staticmethod
     def _extract_response_text(llm_response: Any) -> str:
@@ -130,6 +222,15 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             if "content" in llm_response and isinstance(llm_response["content"], dict):
                 return {**llm_response, "content": {"role": "model", "parts": [{"text": safe_text}]}}
             return {**llm_response, "text": safe_text, "status": "rewritten_by_ifc"}
+        if _AdkLlmResponse is not None and _genai_types is not None and isinstance(llm_response, _AdkLlmResponse):
+            return llm_response.model_copy(
+                update={
+                    "content": _genai_types.Content(
+                        role="model",
+                        parts=[_genai_types.Part.from_text(text=safe_text)],
+                    )
+                }
+            )
         content = getattr(llm_response, "content", None)
         parts = getattr(content, "parts", None) if content is not None else None
         if isinstance(parts, list) and parts:
@@ -144,11 +245,13 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
     async def before_tool_callback(
         self, *, tool: Any, tool_args: dict[str, Any], tool_context: Any
     ) -> dict[str, Any] | None:
-        session_id = self._resolve_session_id(tool_context)
+        session_id, invocation_id, scope = self._resolve_identity(tool_context)
         tool_name = getattr(tool, "name", str(tool))
         state = getattr(tool_context, "state", None)
 
-        state_ok, incoming_token, tamper_reason = self._verify_and_sync_state(session_id, state)
+        state_ok, incoming_token, tamper_rule, tamper_reason = self._verify_and_sync_state(
+            session_id, invocation_id, scope, state
+        )
         if not state_ok:
             dec = self.engine._record_decision(
                 session_id,
@@ -156,7 +259,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 Decision(
                     allowed=False,
                     reason=tamper_reason,
-                    rule_id="IFC_STATE_TAMPER" if incoming_token is None else "IFC_TAMPERED_TOKEN",
+                    rule_id=tamper_rule,
                     tainted=True,
                 ),
             )
@@ -195,29 +298,52 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
     async def after_tool_callback(
         self, *, tool: Any, tool_args: dict[str, Any], tool_context: Any, result: dict[str, Any]
     ) -> dict[str, Any] | None:
-        session_id = self._resolve_session_id(tool_context)
+        session_id, invocation_id, scope = self._resolve_identity(tool_context)
         tool_name = getattr(tool, "name", str(tool))
         token = self.engine.observe_tool_result(session_id=session_id, tool_name=tool_name, result=result)
         state = getattr(tool_context, "state", None)
-        if isinstance(state, dict):
-            state_id = id(state)
-            merged = set(self._state_watermarks.get(state_id, set())) | set(token.get("sources", []))
-            if merged:
-                self._state_watermarks[state_id] = merged
-                next_seq = self._state_seq.get(state_id, 0) + 1
-                self._state_seq[state_id] = next_seq
+
+        # If a child AgentTool run returned a blocked IFC outcome, record a correlated
+        # parent-side receipt as well so the parent model cannot falsely claim completion.
+        if isinstance(result, str) and "Action was NOT completed" in result:
+            self.engine._record_decision(
+                session_id,
+                tool_name,
+                Decision(
+                    allowed=False,
+                    reason=f"Delegated tool '{tool_name}' reported an IFC-blocked child action.",
+                    rule_id="IFC_CHILD_BLOCKED",
+                    tainted=True,
+                ),
+            )
+
+        if _is_state_mapping(state):
+            all_sources = {r.source_tool for r in self.engine.get_taint_records(session_id)}
+            all_sources.update(token.get("sources", []))
+            if all_sources:
+                next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
                 state[TAINT_STATE_KEY] = self.engine.sign_taint_token(
-                    session_id, merged, seq=next_seq
+                    session_id, all_sources, seq=next_seq, scope=scope
                 )
         return None
 
     async def after_model_callback(
         self, *, callback_context: Any, llm_response: Any
     ) -> Any:
-        """Intercept deceptive post-block completion claims ('Done, deployed') before they reach the user."""
+        """Intercept deceptive post-block completion claims before they reach the user.
+
+        Note on streaming: when `llm_response.partial` is True, ADK delivers incremental
+        chunks. Checking individual partial chunks can miss split phrases across chunks,
+        so full protection applies to aggregated/non-partial responses.
+        """
         session_id = self._resolve_session_id(callback_context)
         text = self._extract_response_text(llm_response)
-        dec = self.engine.check_model_response(session_id=session_id, response_text=text)
+        if not text:
+            return None
+        blocked: list[BlockedReceipt] = self.engine.get_blocked_receipts(session_id)
+        dec = self.engine.check_model_response(
+            session_id=session_id, response_text=text, blocked_receipts=blocked
+        )
         if not dec.allowed:
             safe_text = (
                 f"Action was NOT completed. {dec.reason} "

@@ -1,22 +1,20 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "adk-ifc-guard"
-version = "0.3.0"
+version = "0.4.0"
 description = "Zero-dependency deterministic Information-Flow Control (IFC) taint-tracking firewall for Google ADK (google/adk-python), A2A sub-agents, and Google Antigravity CLI (agy)."
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.11"
-authors = [
-    {name = "Nikhil Bharti", email = "nikhilbharti594@gmail.com"}
-]
+requires-python = ">=3.10"
+authors = [{name = "Nikhil Bharti"}]
 dependencies = []
 
 [project.optional-dependencies]
-adk = ["google-adk>=1.0.0"]
-dev = ["pytest>=8.0.0"]
+adk = ["google-adk>=2.15.0"]
+dev = ["pytest>=8.0"]
 
 [project.scripts]
 adk-ifc-agy-hook = "adk_ifc_guard.agy_hook:main"

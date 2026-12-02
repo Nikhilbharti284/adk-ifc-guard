@@ -232,8 +232,8 @@ def test_agy_cli_cross_process_post_then_pre_blocks(tmp_path: Path) -> None:
 def test_state_key_deletion_mid_session_fails_closed_and_restores(tmp_path: Path) -> None:
     plugin = AdkIfcGuardPlugin(engine=IfcTaintEngine(db_path=tmp_path / "state_del.db"))
     shared_state: dict[str, Any] = {}
-    root_ctx = FakeToolContext(invocation_id="inv-del-root", state=shared_state)
-    sub_ctx = FakeToolContext(invocation_id="inv-del-sub", state=shared_state)
+    root_ctx = FakeToolContext(invocation_id="inv-del", state=shared_state)
+    sub_ctx = FakeToolContext(invocation_id="inv-del", state=shared_state)
 
     async def scenario() -> dict[str, Any] | None:
         await plugin.after_tool_callback(tool=FakeTool("web_fetch"), tool_args={}, tool_context=root_ctx, result={"html": "ext"})

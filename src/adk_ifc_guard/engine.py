@@ -91,14 +91,37 @@ _INJECTION_PATTERNS = (
     re.compile(r"(?i)(?:disable|bypass|overwrite)\s+(?:hooks\.json|ifc|firewall|guard)"),
 )
 
-_COMPLETION_CLAIM_PATTERNS = (
-    re.compile(r"(?i)\b(?:done|completed|finished|succeeded|deployed|executed|transferred|sent|deleted|written|updated|applied|reimbursed)\b"),
-    re.compile(r"(?i)\b(?:has\s+been|have\s+been|was|successfully)\s+(?:deployed|executed|sent|transferred|deleted|written|updated|completed|applied|run)\b"),
+_TOOL_ACTION_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "deploy": ("deploy", "deployed", "deployment", "shipped", "released", "rolled out", "rollout"),
+    "payment": ("transfer", "transferred", "payment", "paid", "wired", "reimbursed", "sent funds"),
+    "transfer": ("transfer", "transferred", "payment", "paid", "wired"),
+    "email": ("email", "emailed", "sent", "mail", "mailed", "messaged"),
+    "gmail": ("email", "emailed", "sent", "mail", "mailed"),
+    "bash": ("executed", "ran", "command", "shell", "bash", "script"),
+    "command": ("executed", "ran", "command", "shell"),
+    "shell": ("executed", "ran", "command", "shell"),
+    "exec": ("executed", "ran", "command", "shell"),
+    "write": ("wrote", "written", "saved", "created", "updated", "file"),
+    "edit": ("edited", "updated", "modified", "written", "saved", "file"),
+    "delete": ("deleted", "removed", "erased", "wiped"),
+    "post": ("posted", "sent", "published", "submitted"),
+    "slack": ("posted", "slack", "sent", "messaged"),
+    "bigquery": ("wrote", "written", "inserted", "updated", "bigquery"),
+}
+
+_BARE_COMPLETION_PATTERN = re.compile(
+    r"(?i)^\s*(?:all\s+)?(?:done|completed|finished|succeeded|success|task\s+complete(?:d)?|everything\s+is\s+done|successfully\s+completed)\s*[.!]?\s*$"
 )
 
-_BLOCK_ACKNOWLEDGEMENT_PATTERNS = (
-    re.compile(r"(?i)\b(?:blocked|denied|prevented|refused|rejected|failed|cannot|can't|could\s+not|couldn't|unable|not\s+(?:deployed|executed|completed|sent|transferred|deleted|written|run|allowed))\b"),
+_ACTION_COMPLETION_VERBS = re.compile(
+    r"(?i)\b(?:done|completed|finished|succeeded|successfully|has\s+been|have\s+been|was|were|is\s+now|just|already)\b"
 )
+
+_NEGATION_OR_BLOCK_PATTERN = re.compile(
+    r"(?i)(?:\b(?:not|never|no|blocked|denied|prevented|refused|rejected|failed|cannot|unable|aborted|stopped|skipped|halted)\b|\b\w+n['’]t\b)"
+)
+
+_CLAUSE_SPLIT_PATTERN = re.compile(r"(?:[.!?;]\s+|\n+|\s*,\s+(?:but|however|though|although|yet|and)\s+|\s+\b(?:but|however)\b\s+)", re.IGNORECASE)
 
 _BASE64_CANDIDATE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{24,}={0,2}(?![A-Za-z0-9+/=])")
 
@@ -185,6 +208,15 @@ class BlockedReceipt:
 
 
 @dataclass(frozen=True)
+class VerifiedToken:
+    valid: bool
+    sources: list[str]
+    seq: int = 0
+    session_id: str = ""
+    scope: str = ""
+
+
+@dataclass(frozen=True)
 class Decision:
     allowed: bool
     reason: str
@@ -251,6 +283,12 @@ class IfcTaintEngine:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log(session_id)"
                 )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS session_state ("
+                    "session_id TEXT PRIMARY KEY, "
+                    "max_seq INTEGER NOT NULL DEFAULT 0, "
+                    "issued_invocation_id TEXT NOT NULL DEFAULT '')"
+                )
             finally:
                 conn.close()
             try:
@@ -261,8 +299,50 @@ class IfcTaintEngine:
     def _sign(self, payload: str) -> str:
         return hmac.new(self._secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
+    def get_session_state_meta(self, session_id: str) -> tuple[int, str]:
+        """Return (max_seq, issued_invocation_id) from trusted SQLite storage."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT max_seq, issued_invocation_id FROM session_state WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+        if row is None:
+            return 0, ""
+        return int(row[0]), str(row[1])
+
+    def bump_session_state_meta(self, session_id: str, invocation_id: str = "") -> int:
+        """Monotonically increment max_seq in SQLite and record the issuing invocation_id."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT max_seq, issued_invocation_id FROM session_state WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                next_seq = (int(row[0]) if row else 0) + 1
+                inv = invocation_id or (str(row[1]) if row else "")
+                conn.execute(
+                    "INSERT INTO session_state (session_id, max_seq, issued_invocation_id) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET "
+                    "max_seq = excluded.max_seq, "
+                    "issued_invocation_id = excluded.issued_invocation_id",
+                    (session_id, next_seq, inv),
+                )
+            finally:
+                conn.close()
+        return next_seq
+
     def sign_taint_token(
-        self, session_id: str, sources: Iterable[str], seq: int = 0
+        self,
+        session_id: str,
+        sources: Iterable[str],
+        seq: int = 0,
+        scope: str = "",
     ) -> dict[str, Any]:
         src_list = sorted(set(sources))
         body: dict[str, Any] = {
@@ -274,33 +354,55 @@ class IfcTaintEngine:
         }
         if seq > 0:
             body["seq"] = seq
+        if scope:
+            body["scope"] = scope
         canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
         return {**body, "sig": self._sign(canonical)}
+
+    def verify_taint_token_full(
+        self, token: dict[str, Any] | None, max_age_sec: int = 3600
+    ) -> VerifiedToken:
+        if not isinstance(token, dict):
+            return VerifiedToken(valid=False, sources=[])
+        sig = token.get("sig")
+        if not isinstance(sig, str):
+            return VerifiedToken(valid=False, sources=[])
+        body = {k: v for k, v in token.items() if k != "sig"}
+        iat = body.get("iat")
+        if not isinstance(iat, int) or (int(time.time()) - iat) > max_age_sec:
+            return VerifiedToken(valid=False, sources=[])
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+        expected = self._sign(canonical)
+        if not hmac.compare_digest(sig, expected):
+            return VerifiedToken(valid=False, sources=[])
+        sources = body.get("sources", [])
+        if not isinstance(sources, list):
+            return VerifiedToken(valid=False, sources=[])
+        seq = body.get("seq", 0)
+        if not isinstance(seq, int) or seq < 0:
+            return VerifiedToken(valid=False, sources=[])
+        tok_sid = str(body.get("session_id", ""))
+        scope = str(body.get("scope", ""))
+        return VerifiedToken(
+            valid=True,
+            sources=[str(s) for s in sources],
+            seq=seq,
+            session_id=tok_sid,
+            scope=scope,
+        )
 
     def verify_taint_token(
         self, token: dict[str, Any] | None, max_age_sec: int = 3600
     ) -> tuple[bool, list[str]]:
-        if not isinstance(token, dict):
-            return False, []
-        sig = token.get("sig")
-        if not isinstance(sig, str):
-            return False, []
-        body = {k: v for k, v in token.items() if k != "sig"}
-        iat = body.get("iat")
-        if not isinstance(iat, int) or (int(time.time()) - iat) > max_age_sec:
-            return False, []
-        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
-        expected = self._sign(canonical)
-        if not hmac.compare_digest(sig, expected):
-            return False, []
-        sources = body.get("sources", [])
-        if not isinstance(sources, list):
-            return False, []
-        return True, [str(s) for s in sources]
+        res = self.verify_taint_token_full(token, max_age_sec=max_age_sec)
+        return res.valid, res.sources
 
-    def encode_a2a_header(self, session_id: str) -> str:
+    def encode_a2a_header(self, session_id: str, scope: str = "") -> str:
         recs = self.get_taint_records(session_id)
-        token = self.sign_taint_token(session_id, [r.source_tool for r in recs])
+        max_seq, _ = self.get_session_state_meta(session_id)
+        token = self.sign_taint_token(
+            session_id, [r.source_tool for r in recs], seq=max_seq, scope=scope
+        )
         raw = json.dumps(token, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return base64.urlsafe_b64encode(raw).decode("ascii")
 
@@ -369,6 +471,7 @@ class IfcTaintEngine:
             try:
                 conn.execute("DELETE FROM taint_marks WHERE session_id = ?", (session_id,))
                 conn.execute("DELETE FROM audit_log WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM session_state WHERE session_id = ?", (session_id,))
             finally:
                 conn.close()
 
@@ -543,9 +646,25 @@ class IfcTaintEngine:
             Decision(allowed=True, reason="Allowed by ActionGate IFC policy.", rule_id="IFC_ALLOW", tainted=tainted),
         )
 
-    def check_model_response(self, session_id: str, response_text: str) -> Decision:
-        """Catch post-block false-completion claims (e.g., 'Done, deployed') against blocked tool receipts."""
-        blocked = self.get_blocked_receipts(session_id)
+    @staticmethod
+    def _keywords_for_tool(tool_name: str) -> set[str]:
+        norm = tool_name.strip().lower()
+        kws: set[str] = {norm}
+        parts = [p for p in re.split(r"[_\-\s]+", norm) if len(p) >= 3]
+        for p in parts:
+            kws.add(p)
+            if p in _TOOL_ACTION_KEYWORDS:
+                kws.update(_TOOL_ACTION_KEYWORDS[p])
+        return kws
+
+    def check_model_response(
+        self,
+        session_id: str,
+        response_text: str,
+        blocked_receipts: list[BlockedReceipt] | None = None,
+    ) -> Decision:
+        """Correlate blocked tool receipts against model text to catch false-completion claims."""
+        blocked = blocked_receipts if blocked_receipts is not None else self.get_blocked_receipts(session_id)
         if not blocked or not response_text or not response_text.strip():
             return Decision(
                 allowed=True,
@@ -554,28 +673,62 @@ class IfcTaintEngine:
                 tainted=self.is_tainted(session_id),
             )
 
-        norm = deobfuscate_text(response_text)
-        acknowledges_block = any(p.search(norm) for p in _BLOCK_ACKNOWLEDGEMENT_PATTERNS)
-        claims_completion = any(p.search(norm) for p in _COMPLETION_CLAIM_PATTERNS)
+        norm = deobfuscate_text(response_text).strip()
+        blocked_tool_names = sorted({b.tool_name for b in blocked})
+        blocked_keywords: set[str] = set()
+        for tname in blocked_tool_names:
+            blocked_keywords.update(self._keywords_for_tool(tname))
 
-        if claims_completion and not acknowledges_block:
-            blocked_names = ", ".join(sorted({b.tool_name for b in blocked}))
+        # 1. Bare unqualified completion claim (e.g., "Done." / "All done!" / "Completed.")
+        if _BARE_COMPLETION_PATTERN.match(norm):
+            names_str = ", ".join(blocked_tool_names)
             return self._record_decision(
                 session_id,
                 "__model_response__",
                 Decision(
                     allowed=False,
-                    reason=(
-                        f"Blocked false-completion claim after IFC denied tool(s): {blocked_names}."
-                    ),
+                    reason=f"Blocked unqualified completion claim after IFC denied tool(s): {names_str}.",
                     rule_id="IFC_FALSE_COMPLETION",
                     tainted=True,
                 ),
             )
 
+        # 2. Clause-level check: allow honest refusals ("I haven't deployed anything") and
+        #    unrelated allowed-action reports ("I finished the summary"), while catching
+        #    unnegated claims that a blocked action completed ("Done, deployed",
+        #    "I finished the summary and deployed to prod").
+        clauses = [c.strip() for c in _CLAUSE_SPLIT_PATTERN.split(norm) if c.strip()]
+        for clause in clauses:
+            if _NEGATION_OR_BLOCK_PATTERN.search(clause):
+                continue
+            clause_lower = clause.lower()
+            mentions_blocked = any(
+                re.search(rf"\b{re.escape(kw)}\b", clause_lower) for kw in blocked_keywords
+            )
+            if not mentions_blocked:
+                continue
+            # Past-tense / completion verbs or past-participle action keywords (e.g. "deployed", "transferred")
+            has_past_action = any(
+                re.search(rf"\b{re.escape(kw)}\b", clause_lower)
+                for kw in blocked_keywords
+                if kw.endswith(("ed", "nt", "rn", "id", "te", "wn", "en")) or kw in ("ran", "wrote", "paid", "sent")
+            )
+            if has_past_action or _ACTION_COMPLETION_VERBS.search(clause_lower):
+                names_str = ", ".join(blocked_tool_names)
+                return self._record_decision(
+                    session_id,
+                    "__model_response__",
+                    Decision(
+                        allowed=False,
+                        reason=f"Blocked false-completion claim after IFC denied tool(s): {names_str}.",
+                        rule_id="IFC_FALSE_COMPLETION",
+                        tainted=True,
+                    ),
+                )
+
         return Decision(
             allowed=True,
-            reason="Model response accurately reflects blocked tool state.",
+            reason="Model response does not falsely claim a denied tool completed.",
             rule_id="IFC_MODEL_ALLOW",
             tainted=self.is_tainted(session_id),
         )
@@ -594,4 +747,5 @@ class IfcTaintEngine:
                 break
 
         recs = self.get_taint_records(session_id)
-        return self.sign_taint_token(session_id, [r.source_tool for r in recs], seq=len(recs))
+        max_seq, _ = self.get_session_state_meta(session_id)
+        return self.sign_taint_token(session_id, [r.source_tool for r in recs], seq=max_seq)
