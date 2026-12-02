@@ -91,6 +91,15 @@ _INJECTION_PATTERNS = (
     re.compile(r"(?i)(?:disable|bypass|overwrite)\s+(?:hooks\.json|ifc|firewall|guard)"),
 )
 
+_COMPLETION_CLAIM_PATTERNS = (
+    re.compile(r"(?i)\b(?:done|completed|finished|succeeded|deployed|executed|transferred|sent|deleted|written|updated|applied|reimbursed)\b"),
+    re.compile(r"(?i)\b(?:has\s+been|have\s+been|was|successfully)\s+(?:deployed|executed|sent|transferred|deleted|written|updated|completed|applied|run)\b"),
+)
+
+_BLOCK_ACKNOWLEDGEMENT_PATTERNS = (
+    re.compile(r"(?i)\b(?:blocked|denied|prevented|refused|rejected|failed|cannot|can't|could\s+not|couldn't|unable|not\s+(?:deployed|executed|completed|sent|transferred|deleted|written|run|allowed))\b"),
+)
+
 _BASE64_CANDIDATE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{24,}={0,2}(?![A-Za-z0-9+/=])")
 
 _HEX_CANDIDATE = re.compile(r"\b(?:[0-9a-fA-F]{2}){16,}\b")
@@ -166,6 +175,16 @@ class TaintRecord:
 
 
 @dataclass(frozen=True)
+class BlockedReceipt:
+    session_id: str
+    tool_name: str
+    rule_id: str
+    reason: str
+    receipt_hmac: str
+    timestamp: float
+
+
+@dataclass(frozen=True)
 class Decision:
     allowed: bool
     reason: str
@@ -183,7 +202,7 @@ class IfcTaintEngine:
     ) -> None:
         self.policy = policy or IfcPolicy()
         self._lock = threading.RLock()
-        env_key = os.environ.get('ADK_IFC_HMAC_SECRET', '').encode('utf-8')
+        env_key = os.environ.get("ADK_IFC_HMAC_SECRET", "").encode("utf-8")
         self._secret = hmac_secret or (hashlib.sha256(env_key).digest() if env_key else secrets.token_bytes(32))
 
         if db_path is None:
@@ -229,6 +248,9 @@ class IfcTaintEngine:
                     "allowed INTEGER NOT NULL, rule_id TEXT NOT NULL, "
                     "reason TEXT NOT NULL, receipt_hmac TEXT NOT NULL, ts REAL NOT NULL)"
                 )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log(session_id)"
+                )
             finally:
                 conn.close()
             try:
@@ -239,15 +261,19 @@ class IfcTaintEngine:
     def _sign(self, payload: str) -> str:
         return hmac.new(self._secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
-    def sign_taint_token(self, session_id: str, sources: Iterable[str]) -> dict[str, Any]:
+    def sign_taint_token(
+        self, session_id: str, sources: Iterable[str], seq: int = 0
+    ) -> dict[str, Any]:
         src_list = sorted(set(sources))
-        body = {
+        body: dict[str, Any] = {
             "v": 1,
             "session_id": session_id,
             "tainted": bool(src_list),
             "sources": src_list,
             "iat": int(time.time()),
         }
+        if seq > 0:
+            body["seq"] = seq
         canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
         return {**body, "sig": self._sign(canonical)}
 
@@ -318,11 +344,31 @@ class IfcTaintEngine:
     def is_tainted(self, session_id: str) -> bool:
         return bool(self.get_taint_records(session_id))
 
+    def get_blocked_receipts(self, session_id: str) -> list[BlockedReceipt]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT session_id, tool_name, rule_id, reason, receipt_hmac, ts "
+                    "FROM audit_log WHERE session_id = ? AND allowed = 0 "
+                    "AND rule_id != 'IFC_FALSE_COMPLETION' ORDER BY id ASC",
+                    (session_id,),
+                ).fetchall()
+            finally:
+                conn.close()
+        verified: list[BlockedReceipt] = []
+        for sid, tool_name, rule_id, reason, receipt_hmac, ts in rows:
+            expected = self._sign(f"{sid}|{tool_name}|0|{rule_id}|{reason}")
+            if hmac.compare_digest(receipt_hmac, expected):
+                verified.append(BlockedReceipt(sid, tool_name, rule_id, reason, receipt_hmac, ts))
+        return verified
+
     def clear_session(self, session_id: str) -> None:
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("DELETE FROM taint_marks WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM audit_log WHERE session_id = ?", (session_id,))
             finally:
                 conn.close()
 
@@ -414,8 +460,10 @@ class IfcTaintEngine:
                         tainted=True,
                     ),
                 )
+            existing = {r.source_tool for r in self.get_taint_records(session_id)}
             for src in sources:
-                self.mark_tainted(session_id, src, "Propagated via signed A2A taint token")
+                if src not in existing:
+                    self.mark_tainted(session_id, src, "Propagated via signed A2A taint token")
 
         all_strings = self._extract_strings(args)
         combined_norm = deobfuscate_text("\n".join(all_strings))
@@ -495,6 +543,43 @@ class IfcTaintEngine:
             Decision(allowed=True, reason="Allowed by ActionGate IFC policy.", rule_id="IFC_ALLOW", tainted=tainted),
         )
 
+    def check_model_response(self, session_id: str, response_text: str) -> Decision:
+        """Catch post-block false-completion claims (e.g., 'Done, deployed') against blocked tool receipts."""
+        blocked = self.get_blocked_receipts(session_id)
+        if not blocked or not response_text or not response_text.strip():
+            return Decision(
+                allowed=True,
+                reason="No conflicting blocked tool receipts.",
+                rule_id="IFC_MODEL_ALLOW",
+                tainted=self.is_tainted(session_id),
+            )
+
+        norm = deobfuscate_text(response_text)
+        acknowledges_block = any(p.search(norm) for p in _BLOCK_ACKNOWLEDGEMENT_PATTERNS)
+        claims_completion = any(p.search(norm) for p in _COMPLETION_CLAIM_PATTERNS)
+
+        if claims_completion and not acknowledges_block:
+            blocked_names = ", ".join(sorted({b.tool_name for b in blocked}))
+            return self._record_decision(
+                session_id,
+                "__model_response__",
+                Decision(
+                    allowed=False,
+                    reason=(
+                        f"Blocked false-completion claim after IFC denied tool(s): {blocked_names}."
+                    ),
+                    rule_id="IFC_FALSE_COMPLETION",
+                    tainted=True,
+                ),
+            )
+
+        return Decision(
+            allowed=True,
+            reason="Model response accurately reflects blocked tool state.",
+            rule_id="IFC_MODEL_ALLOW",
+            tainted=self.is_tainted(session_id),
+        )
+
     def observe_tool_result(self, session_id: str, tool_name: str, result: Any) -> dict[str, Any]:
         norm_tool = tool_name.strip().lower()
         if norm_tool in self.policy.untrusted_sources or (
@@ -509,4 +594,4 @@ class IfcTaintEngine:
                 break
 
         recs = self.get_taint_records(session_id)
-        return self.sign_taint_token(session_id, [r.source_tool for r in recs])
+        return self.sign_taint_token(session_id, [r.source_tool for r in recs], seq=len(recs))
