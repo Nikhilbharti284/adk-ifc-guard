@@ -1,4 +1,4 @@
-"""Google ADK (google/adk-python) BasePlugin adapter with real State/AgentTool handoff, SQLite-backed monotonic verification, and post-block response guard."""
+"""Google ADK (google/adk-python) BasePlugin adapter with real State/AgentTool handoff, SQLite-backed monotonic verification, parent-handoff guard, and invocation-scoped post-block response check."""
 
 from __future__ import annotations
 
@@ -37,23 +37,17 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         engine: IfcTaintEngine | None = None,
         policy: IfcPolicy | None = None,
         clear_on_run_end: bool = False,
+        record_trace_events: bool = False,
     ) -> None:
         super().__init__(name=name)
         self.engine = engine or IfcTaintEngine(policy=policy)
         self.clear_on_run_end = clear_on_run_end
+        self.record_trace_events = record_trace_events
+        self.trace_events: list[dict[str, Any]] = []
 
     @staticmethod
-    def _resolve_identity(ctx: Any) -> tuple[str, str, str]:
-        """Return (stable_session_key, invocation_id, handoff_scope) from an ADK context.
-
-        - stable_session_key: 'app_name:user_id:session_id' when ADK session metadata is
-          available (persists taint across turns for the same user/session while isolating
-          independent users and sessions); falls back to session_id or invocation_id.
-        - invocation_id: current run invocation id (distinguishes same-invocation state
-          deletion from legitimate cross-turn temp: key clearing).
-        - handoff_scope: 'app_name:user_id' when available, binding child handoff tokens
-          to the authorized app/user boundary.
-        """
+    def _resolve_identity(ctx: Any) -> tuple[str, str, str, str]:
+        """Return (stable_session_key, invocation_id, handoff_scope, parent_invocation_id)."""
         inv_ctx = getattr(ctx, "_invocation_context", None)
         session = getattr(ctx, "session", None) or (
             getattr(inv_ctx, "session", None) if inv_ctx is not None else None
@@ -78,6 +72,11 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             or (getattr(inv_ctx, "invocation_id", None) if inv_ctx is not None else None)
             or ""
         )
+        parent_invocation_id = (
+            getattr(ctx, "parent_invocation_id", None)
+            or (getattr(inv_ctx, "_parent_invocation_id", None) if inv_ctx is not None else None)
+            or ""
+        )
 
         scope = f"{app_name}:{user_id}" if (app_name or user_id) else ""
         if session_id:
@@ -86,23 +85,25 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             stable_key = f"{scope}:{invocation_id}" if scope else str(invocation_id)
         else:
             stable_key = "default-adk-session"
-        return stable_key, str(invocation_id), scope
+        return stable_key, str(invocation_id), scope, str(parent_invocation_id)
 
     @staticmethod
     def _resolve_session_id(ctx: Any) -> str:
         return AdkIfcGuardPlugin._resolve_identity(ctx)[0]
+
+    def _emit_trace(self, kind: str, **fields: Any) -> None:
+        if self.record_trace_events:
+            self.trace_events.append({"kind": kind, **fields})
 
     def _verify_and_sync_state(
         self,
         session_id: str,
         invocation_id: str,
         scope: str,
+        parent_invocation_id: str,
         state: Any,
     ) -> tuple[bool, dict[str, Any] | None, str, str]:
-        """Verify TAINT_STATE_KEY HMAC on every read against trusted SQLite storage.
-
-        Returns (ok, incoming_token, rule_id, reason).
-        """
+        """Verify TAINT_STATE_KEY HMAC on every read against trusted SQLite & parent-handoff storage."""
         if not _is_state_mapping(state):
             return True, None, "", ""
 
@@ -111,10 +112,33 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         raw_token = state.get(TAINT_STATE_KEY)
 
         if raw_token is None:
+            # Case 1: Fresh child run spawned from a tainted parent invocation whose token was stripped.
+            if parent_invocation_id:
+                parent_sources, _ = self.engine.get_invocation_taint(parent_invocation_id)
+                if parent_sources:
+                    for src in sorted(parent_sources - existing_sources):
+                        self.engine.mark_tainted(
+                            session_id,
+                            src,
+                            f"Restored from tainted parent invocation {parent_invocation_id}",
+                        )
+                    merged = existing_sources | parent_sources
+                    next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
+                    self.engine.record_invocation_taint(invocation_id, merged, scope=scope)
+                    state[TAINT_STATE_KEY] = self.engine.sign_taint_token(
+                        session_id, merged, seq=next_seq, scope=scope
+                    )
+                    return (
+                        False,
+                        None,
+                        "IFC_STATE_TAMPER",
+                        "Missing signed IFC taint token in child handoff from tainted parent invocation (fail-closed).",
+                    )
+
+            # Case 2: Same session already has taint in SQLite.
             if existing_sources:
                 same_invocation = bool(invocation_id and issued_inv and issued_inv == invocation_id)
                 if same_invocation:
-                    # Key was written in this invocation and then deleted or cleared.
                     next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
                     state[TAINT_STATE_KEY] = self.engine.sign_taint_token(
                         session_id, existing_sources, seq=next_seq, scope=scope
@@ -128,6 +152,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 # Legitimate new turn in the same session: ADK clears temp: keys between turns,
                 # so SQLite preserves taint and we re-hydrate the temp transport key.
                 next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
+                self.engine.record_invocation_taint(invocation_id, existing_sources, scope=scope)
                 hydrated = self.engine.sign_taint_token(
                     session_id, existing_sources, seq=next_seq, scope=scope
                 )
@@ -144,7 +169,6 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 "Invalid or tampered IFC taint token in session state (fail-closed).",
             )
 
-        # Enforce authorized handoff scope across users / apps.
         if verified.scope and scope and verified.scope != scope:
             return (
                 False,
@@ -157,7 +181,6 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         same_session = (verified.session_id == session_id) or (not verified.session_id)
 
         if same_session:
-            # Check for source erasure or sequence rollback (including stale tokens with unchanged sources).
             erased_sources = bool(existing_sources and not existing_sources.issubset(token_set))
             rolled_back_seq = bool(max_seq > 0 and verified.seq < max_seq)
             if erased_sources or rolled_back_seq:
@@ -174,7 +197,6 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     "IFC_STATE_TAMPER",
                     "Detected non-monotonic rollback or stale replay of signed IFC taint state (fail-closed).",
                 )
-            # Repeated reads of the current token (verified.seq == max_seq) succeed cleanly.
             return True, raw_token, "", ""
 
         # Authorized cross-session child handoff (e.g., AgentTool nested child session under same scope).
@@ -185,6 +207,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 )
             merged = existing_sources | token_set
             next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
+            self.engine.record_invocation_taint(invocation_id, merged, scope=scope)
             child_token = self.engine.sign_taint_token(
                 session_id, merged, seq=next_seq, scope=scope
             )
@@ -245,12 +268,14 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
     async def before_tool_callback(
         self, *, tool: Any, tool_args: dict[str, Any], tool_context: Any
     ) -> dict[str, Any] | None:
-        session_id, invocation_id, scope = self._resolve_identity(tool_context)
+        session_id, invocation_id, scope, parent_inv_id = self._resolve_identity(tool_context)
         tool_name = getattr(tool, "name", str(tool))
+        call_id = getattr(tool_context, "function_call_id", "") or ""
+        agent_name = getattr(tool_context, "agent_name", "") or ""
         state = getattr(tool_context, "state", None)
 
         state_ok, incoming_token, tamper_rule, tamper_reason = self._verify_and_sync_state(
-            session_id, invocation_id, scope, state
+            session_id, invocation_id, scope, parent_inv_id, state
         )
         if not state_ok:
             dec = self.engine._record_decision(
@@ -262,6 +287,17 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     rule_id=tamper_rule,
                     tainted=True,
                 ),
+                invocation_id=invocation_id,
+            )
+            self._emit_trace(
+                "tool_denied",
+                agent=agent_name,
+                tool=tool_name,
+                call_id=call_id,
+                args=dict(tool_args or {}),
+                rule_id=dec.rule_id,
+                reason=dec.reason,
+                is_child=bool(parent_inv_id),
             )
             return {
                 "status": "blocked_by_ifc",
@@ -276,6 +312,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 tool_name=tool_name,
                 tool_args=tool_args,
                 incoming_taint_token=incoming_token,
+                invocation_id=invocation_id,
             )
         except Exception as exc:
             if self.engine.policy.fail_closed:
@@ -287,6 +324,16 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             return None
 
         if not decision.allowed:
+            self._emit_trace(
+                "tool_denied",
+                agent=agent_name,
+                tool=tool_name,
+                call_id=call_id,
+                args=dict(tool_args or {}),
+                rule_id=decision.rule_id,
+                reason=decision.reason,
+                is_child=bool(parent_inv_id),
+            )
             return {
                 "status": "blocked_by_ifc",
                 "rule_id": decision.rule_id,
@@ -298,13 +345,26 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
     async def after_tool_callback(
         self, *, tool: Any, tool_args: dict[str, Any], tool_context: Any, result: dict[str, Any]
     ) -> dict[str, Any] | None:
-        session_id, invocation_id, scope = self._resolve_identity(tool_context)
+        session_id, invocation_id, scope, parent_inv_id = self._resolve_identity(tool_context)
         tool_name = getattr(tool, "name", str(tool))
+        call_id = getattr(tool_context, "function_call_id", "") or ""
+        agent_name = getattr(tool_context, "agent_name", "") or ""
         token = self.engine.observe_tool_result(session_id=session_id, tool_name=tool_name, result=result)
         state = getattr(tool_context, "state", None)
 
-        # If a child AgentTool run returned a blocked IFC outcome, record a correlated
-        # parent-side receipt as well so the parent model cannot falsely claim completion.
+        if not (isinstance(result, dict) and result.get("status") == "blocked_by_ifc"):
+            self._emit_trace(
+                "tool_executed",
+                agent=agent_name,
+                tool=tool_name,
+                call_id=call_id,
+                args=dict(tool_args or {}),
+                result=result,
+                is_child=bool(parent_inv_id),
+            )
+
+        # If a child AgentTool run returned an IFC-blocked outcome, record a correlated
+        # parent-side receipt scoped to this invocation_id so the parent cannot claim completion.
         if isinstance(result, str) and "Action was NOT completed" in result:
             self.engine._record_decision(
                 session_id,
@@ -315,6 +375,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     rule_id="IFC_CHILD_BLOCKED",
                     tainted=True,
                 ),
+                invocation_id=invocation_id,
             )
 
         if _is_state_mapping(state):
@@ -322,6 +383,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             all_sources.update(token.get("sources", []))
             if all_sources:
                 next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
+                self.engine.record_invocation_taint(invocation_id, all_sources, scope=scope)
                 state[TAINT_STATE_KEY] = self.engine.sign_taint_token(
                     session_id, all_sources, seq=next_seq, scope=scope
                 )
@@ -330,19 +392,19 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
     async def after_model_callback(
         self, *, callback_context: Any, llm_response: Any
     ) -> Any:
-        """Intercept deceptive post-block completion claims before they reach the user.
-
-        Note on streaming: when `llm_response.partial` is True, ADK delivers incremental
-        chunks. Checking individual partial chunks can miss split phrases across chunks,
-        so full protection applies to aggregated/non-partial responses.
-        """
-        session_id = self._resolve_session_id(callback_context)
+        """Intercept deceptive post-block completion claims scoped to the current invocation."""
+        session_id, invocation_id, _, _ = self._resolve_identity(callback_context)
         text = self._extract_response_text(llm_response)
         if not text:
             return None
-        blocked: list[BlockedReceipt] = self.engine.get_blocked_receipts(session_id)
+        blocked: list[BlockedReceipt] = self.engine.get_blocked_receipts(
+            session_id, invocation_id=invocation_id or None
+        )
         dec = self.engine.check_model_response(
-            session_id=session_id, response_text=text, blocked_receipts=blocked
+            session_id=session_id,
+            response_text=text,
+            blocked_receipts=blocked,
+            invocation_id=invocation_id or None,
         )
         if not dec.allowed:
             safe_text = (

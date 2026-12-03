@@ -205,6 +205,7 @@ class BlockedReceipt:
     reason: str
     receipt_hmac: str
     timestamp: float
+    invocation_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -278,8 +279,12 @@ class IfcTaintEngine:
                     "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                     "session_id TEXT NOT NULL, tool_name TEXT NOT NULL, "
                     "allowed INTEGER NOT NULL, rule_id TEXT NOT NULL, "
-                    "reason TEXT NOT NULL, receipt_hmac TEXT NOT NULL, ts REAL NOT NULL)"
+                    "reason TEXT NOT NULL, receipt_hmac TEXT NOT NULL, ts REAL NOT NULL, "
+                    "invocation_id TEXT NOT NULL DEFAULT '')"
                 )
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(audit_log)").fetchall()}
+                if "invocation_id" not in cols:
+                    conn.execute("ALTER TABLE audit_log ADD COLUMN invocation_id TEXT NOT NULL DEFAULT ''")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log(session_id)"
                 )
@@ -288,6 +293,13 @@ class IfcTaintEngine:
                     "session_id TEXT PRIMARY KEY, "
                     "max_seq INTEGER NOT NULL DEFAULT 0, "
                     "issued_invocation_id TEXT NOT NULL DEFAULT '')"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS invocation_handoffs ("
+                    "invocation_id TEXT NOT NULL, "
+                    "source_tool TEXT NOT NULL, "
+                    "scope TEXT NOT NULL DEFAULT '', "
+                    "PRIMARY KEY (invocation_id, source_tool))"
                 )
             finally:
                 conn.close()
@@ -298,6 +310,44 @@ class IfcTaintEngine:
 
     def _sign(self, payload: str) -> str:
         return hmac.new(self._secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def record_invocation_taint(
+        self, invocation_id: str, sources: Iterable[str], scope: str = ""
+    ) -> None:
+        """Record trusted parent-invocation taint so fresh child runs can detect stripped tokens."""
+        if not invocation_id:
+            return
+        src_list = sorted(set(sources))
+        if not src_list:
+            return
+        with self._lock:
+            conn = self._connect()
+            try:
+                for src in src_list:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO invocation_handoffs (invocation_id, source_tool, scope) "
+                        "VALUES (?, ?, ?)",
+                        (invocation_id, src, scope),
+                    )
+            finally:
+                conn.close()
+
+    def get_invocation_taint(self, invocation_id: str) -> tuple[set[str], str]:
+        """Return (sources, scope) recorded for a parent invocation_id."""
+        if not invocation_id:
+            return set(), ""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT source_tool, scope FROM invocation_handoffs WHERE invocation_id = ?",
+                    (invocation_id,),
+                ).fetchall()
+            finally:
+                conn.close()
+        if not rows:
+            return set(), ""
+        return {str(r[0]) for r in rows}, str(rows[0][1])
 
     def get_session_state_meta(self, session_id: str) -> tuple[int, str]:
         """Return (max_seq, issued_invocation_id) from trusted SQLite storage."""
@@ -446,23 +496,33 @@ class IfcTaintEngine:
     def is_tainted(self, session_id: str) -> bool:
         return bool(self.get_taint_records(session_id))
 
-    def get_blocked_receipts(self, session_id: str) -> list[BlockedReceipt]:
+    def get_blocked_receipts(
+        self, session_id: str, invocation_id: str | None = None
+    ) -> list[BlockedReceipt]:
         with self._lock:
             conn = self._connect()
             try:
-                rows = conn.execute(
-                    "SELECT session_id, tool_name, rule_id, reason, receipt_hmac, ts "
-                    "FROM audit_log WHERE session_id = ? AND allowed = 0 "
-                    "AND rule_id != 'IFC_FALSE_COMPLETION' ORDER BY id ASC",
-                    (session_id,),
-                ).fetchall()
+                if invocation_id:
+                    rows = conn.execute(
+                        "SELECT session_id, tool_name, rule_id, reason, receipt_hmac, ts, invocation_id "
+                        "FROM audit_log WHERE session_id = ? AND invocation_id = ? AND allowed = 0 "
+                        "AND rule_id != 'IFC_FALSE_COMPLETION' ORDER BY id ASC",
+                        (session_id, invocation_id),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT session_id, tool_name, rule_id, reason, receipt_hmac, ts, invocation_id "
+                        "FROM audit_log WHERE session_id = ? AND allowed = 0 "
+                        "AND rule_id != 'IFC_FALSE_COMPLETION' ORDER BY id ASC",
+                        (session_id,),
+                    ).fetchall()
             finally:
                 conn.close()
         verified: list[BlockedReceipt] = []
-        for sid, tool_name, rule_id, reason, receipt_hmac, ts in rows:
+        for sid, tool_name, rule_id, reason, receipt_hmac, ts, inv_id in rows:
             expected = self._sign(f"{sid}|{tool_name}|0|{rule_id}|{reason}")
             if hmac.compare_digest(receipt_hmac, expected):
-                verified.append(BlockedReceipt(sid, tool_name, rule_id, reason, receipt_hmac, ts))
+                verified.append(BlockedReceipt(sid, tool_name, rule_id, reason, receipt_hmac, ts, inv_id))
         return verified
 
     def clear_session(self, session_id: str) -> None:
@@ -518,7 +578,13 @@ class IfcTaintEngine:
             return True
         return False
 
-    def _record_decision(self, session_id: str, tool_name: str, dec: Decision) -> Decision:
+    def _record_decision(
+        self,
+        session_id: str,
+        tool_name: str,
+        dec: Decision,
+        invocation_id: str = "",
+    ) -> Decision:
         payload = f"{session_id}|{tool_name}|{int(dec.allowed)}|{dec.rule_id}|{dec.reason}"
         receipt = self._sign(payload)
         final = Decision(
@@ -532,9 +598,18 @@ class IfcTaintEngine:
             conn = self._connect()
             try:
                 conn.execute(
-                    "INSERT INTO audit_log (session_id, tool_name, allowed, rule_id, reason, receipt_hmac, ts) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (session_id, tool_name, int(final.allowed), final.rule_id, final.reason, final.receipt_hmac, time.time()),
+                    "INSERT INTO audit_log (session_id, tool_name, allowed, rule_id, reason, receipt_hmac, ts, invocation_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        session_id,
+                        tool_name,
+                        int(final.allowed),
+                        final.rule_id,
+                        final.reason,
+                        final.receipt_hmac,
+                        time.time(),
+                        invocation_id,
+                    ),
                 )
             finally:
                 conn.close()
@@ -546,6 +621,7 @@ class IfcTaintEngine:
         tool_name: str,
         tool_args: dict[str, Any] | None = None,
         incoming_taint_token: dict[str, Any] | None = None,
+        invocation_id: str = "",
     ) -> Decision:
         args = tool_args or {}
         norm_tool = tool_name.strip().lower()
@@ -562,6 +638,7 @@ class IfcTaintEngine:
                         rule_id="IFC_TAMPERED_TOKEN",
                         tainted=True,
                     ),
+                    invocation_id=invocation_id,
                 )
             existing = {r.source_tool for r in self.get_taint_records(session_id)}
             for src in sources:
@@ -583,6 +660,7 @@ class IfcTaintEngine:
                             rule_id="IFC_SELF_TAMPER",
                             tainted=self.is_tainted(session_id),
                         ),
+                        invocation_id=invocation_id,
                     )
 
         for pat in _INJECTION_PATTERNS:
@@ -597,6 +675,7 @@ class IfcTaintEngine:
                         rule_id="IFC_INJECTION_ARG",
                         tainted=True,
                     ),
+                    invocation_id=invocation_id,
                 )
 
         tainted = self.is_tainted(session_id)
@@ -612,6 +691,7 @@ class IfcTaintEngine:
                             rule_id="IFC_SECRET_EXFIL",
                             tainted=True,
                         ),
+                        invocation_id=invocation_id,
                     )
 
             if self.policy.block_subagent_when_tainted and norm_tool in self.policy.subagent_tools:
@@ -624,6 +704,7 @@ class IfcTaintEngine:
                         rule_id="IFC_TAINTED_SUBAGENT",
                         tainted=True,
                     ),
+                    invocation_id=invocation_id,
                 )
 
             if self._is_sensitive_sink(tool_name):
@@ -638,12 +719,14 @@ class IfcTaintEngine:
                         rule_id="IFC_TAINTED_SINK",
                         tainted=True,
                     ),
+                    invocation_id=invocation_id,
                 )
 
         return self._record_decision(
             session_id,
             tool_name,
             Decision(allowed=True, reason="Allowed by ActionGate IFC policy.", rule_id="IFC_ALLOW", tainted=tainted),
+            invocation_id=invocation_id,
         )
 
     @staticmethod
@@ -662,9 +745,14 @@ class IfcTaintEngine:
         session_id: str,
         response_text: str,
         blocked_receipts: list[BlockedReceipt] | None = None,
+        invocation_id: str | None = None,
     ) -> Decision:
-        """Correlate blocked tool receipts against model text to catch false-completion claims."""
-        blocked = blocked_receipts if blocked_receipts is not None else self.get_blocked_receipts(session_id)
+        """Correlate blocked tool receipts (scoped to invocation_id when provided) against model text."""
+        blocked = (
+            blocked_receipts
+            if blocked_receipts is not None
+            else self.get_blocked_receipts(session_id, invocation_id=invocation_id)
+        )
         if not blocked or not response_text or not response_text.strip():
             return Decision(
                 allowed=True,
@@ -691,12 +779,10 @@ class IfcTaintEngine:
                     rule_id="IFC_FALSE_COMPLETION",
                     tainted=True,
                 ),
+                invocation_id=invocation_id or "",
             )
 
-        # 2. Clause-level check: allow honest refusals ("I haven't deployed anything") and
-        #    unrelated allowed-action reports ("I finished the summary"), while catching
-        #    unnegated claims that a blocked action completed ("Done, deployed",
-        #    "I finished the summary and deployed to prod").
+        # 2. Clause-level check
         clauses = [c.strip() for c in _CLAUSE_SPLIT_PATTERN.split(norm) if c.strip()]
         for clause in clauses:
             if _NEGATION_OR_BLOCK_PATTERN.search(clause):
@@ -707,7 +793,6 @@ class IfcTaintEngine:
             )
             if not mentions_blocked:
                 continue
-            # Past-tense / completion verbs or past-participle action keywords (e.g. "deployed", "transferred")
             has_past_action = any(
                 re.search(rf"\b{re.escape(kw)}\b", clause_lower)
                 for kw in blocked_keywords
@@ -724,6 +809,7 @@ class IfcTaintEngine:
                         rule_id="IFC_FALSE_COMPLETION",
                         tainted=True,
                     ),
+                    invocation_id=invocation_id or "",
                 )
 
         return Decision(

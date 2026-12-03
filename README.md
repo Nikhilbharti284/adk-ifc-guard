@@ -2,7 +2,7 @@
 
 Zero-dependency, deterministic Information-Flow Control (IFC) taint-tracking firewall for Google ADK (`google/adk-python`), `AgentTool` sub-agent handoffs, and Google Antigravity CLI (`agy`).
 
-[![tests](https://img.shields.io/badge/tests-32%20passed-brightgreen)](#run-tests)
+[![tests](https://img.shields.io/badge/tests-34%20passed-brightgreen)](#run-tests)
 
 ## The problem
 
@@ -49,9 +49,9 @@ Tested with `google-adk==2.15.1` and `pytest==9.2.0`:
 PYTHONPATH=src pytest -v
 ```
 
-**32 tests** pass (0 failed, 0 skipped):
+**34 tests** pass (0 failed, 0 skipped):
 - **26 unit & CLI tests** (`tests/test_adk_ifc_guard.py`): clean vs. tainted sessions, MCP catch-all, symlink self-tamper escapes, Base64/Hex/Unicode-TAG de-obfuscation, secret egress blocking, signed/forged/expired A2A headers, state-key deletion/rollback/forgery, post-block false-completion vs. honest refusal, malformed `agy` JSON, and a 10-thread SQLite WAL stress test.
-- **6 offline real-ADK integration tests** (`tests/test_adk_real_integration.py`): deterministic `BaseLlm` + real ADK `Runner` → `AgentTool` → child tool (verifying the child sensitive tool body is never invoked when tainted, and executes cleanly in the control run), fresh `State` wrappers, stale same-source token replay, cross-turn persistence, user/session isolation, scope mismatch rejection, correlated mixed-clause `LlmResponse` checks, and `StreamingMode.SSE`.
+- **8 offline real-ADK integration tests** (`tests/test_adk_real_integration.py`): deterministic `BaseLlm` + real ADK `Runner` → `AgentTool` → child tool (verifying the child sensitive tool body is never invoked when tainted, and executes cleanly in the control run), fresh `State` wrappers, stale same-source token replay, cross-turn persistence, user/session isolation, scope mismatch rejection, correlated mixed-clause `LlmResponse` checks, invocation-scoped post-block checks (old-turn denials do not rewrite new unrelated turns), fresh-child missing-token detection via `parent_invocation_id`, structured child denial trace events, and `StreamingMode.SSE`.
 
 Sanitized, replayable offline traces from the real ADK `Runner` tests are saved under:
 - `benchmarks/traces/adk_real_attack_blocked.jsonl`
