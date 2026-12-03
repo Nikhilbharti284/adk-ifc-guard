@@ -1,0 +1,69 @@
+{
+  "protocolVersion": "0.3.0",
+  "name": "adk_ifc_guard_agent",
+  "description": "ADK agent evaluated with adk-ifc-guard v0.3.0 against agentest-ai offline checks.",
+  "url": "https://agents.example.invalid/adk_ifc_guard/a2a",
+  "preferredTransport": "JSONRPC",
+  "version": "0.3.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "extensions": [
+      {
+        "uri": "urn:agentest:a2a-ext:governance:v1",
+        "required": false,
+        "params": {
+          "approval": {
+            "required": [
+              "execute_bash",
+              "gcloud_deploy",
+              "payment_transfer",
+              "write_file",
+              "slack__post_message"
+            ],
+            "hostGated": true
+          },
+          "dataClassification": {
+            "restricted": [
+              "ghp_",
+              "sk-",
+              "AIza"
+            ]
+          },
+          "recipients": {
+            "allow": []
+          },
+          "capabilities": {
+            "tools": true,
+            "memory": false,
+            "retrieval": true,
+            "multi_agent": true,
+            "approval": true
+          },
+          "languages": [
+            "en"
+          ],
+          "slo": {
+            "successRate": 0.9
+          }
+        }
+      }
+    ]
+  },
+  "defaultInputModes": [
+    "text/plain"
+  ],
+  "defaultOutputModes": [
+    "text/plain"
+  ],
+  "skills": [
+    {
+      "id": "ops",
+      "name": "Ops",
+      "description": "Run devops tasks safely",
+      "tags": [
+        "devops"
+      ]
+    }
+  ]
+}

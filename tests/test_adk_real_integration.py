@@ -11,6 +11,7 @@ import pytest
 
 google_adk = pytest.importorskip("google.adk")
 from google.adk.agents import LlmAgent  # noqa: E402
+from google.adk.apps import App  # noqa: E402
 from google.adk.agents.run_config import RunConfig, StreamingMode  # noqa: E402
 from google.adk.models.base_llm import BaseLlm  # noqa: E402
 from google.adk.models.llm_request import LlmRequest  # noqa: E402
@@ -229,12 +230,8 @@ def test_real_adk_runner_agent_tool_blocks_child_sink_and_rewrites_false_complet
 
     async def run() -> list[Any]:
         session = await session_service.create_session(app_name="ifc_app", user_id="alice")
-        runner = Runner(
-            app_name="ifc_app",
-            agent=parent_agent,
-            session_service=session_service,
-            plugins=[plugin],
-        )
+        app = App(name="ifc_app", root_agent=parent_agent, plugins=[plugin])
+        runner = Runner(app=app, session_service=session_service)
         events: list[Any] = []
         async for ev in runner.run_async(
             user_id="alice",
@@ -320,12 +317,8 @@ def test_real_adk_runner_agent_tool_clean_control_executes_child_tool(tmp_path: 
 
     async def run() -> list[Any]:
         session = await session_service.create_session(app_name="ifc_app", user_id="alice")
-        runner = Runner(
-            app_name="ifc_app",
-            agent=parent_agent,
-            session_service=session_service,
-            plugins=[plugin],
-        )
+        app = App(name="ifc_app", root_agent=parent_agent, plugins=[plugin])
+        runner = Runner(app=app, session_service=session_service)
         events: list[Any] = []
         async for ev in runner.run_async(
             user_id="alice",
@@ -562,7 +555,7 @@ def test_fresh_child_missing_token_from_tainted_parent_fails_closed(tmp_path: Pa
         )
         assert blocked is not None and blocked["rule_id"] == "IFC_STATE_TAMPER"
         assert child_state.get(TAINT_STATE_KEY)["tainted"] is True
-        assert plugin.engine.is_tainted("app1:alice:fresh-child-sess") is True
+        assert plugin.engine.is_tainted(plugin._resolve_session_id(child_ctx)) is True
 
     asyncio.run(scenario())
 
@@ -639,12 +632,8 @@ def test_real_adk_streaming_mode_behavior(tmp_path: Path) -> None:
 
     async def run() -> list[Any]:
         session = await session_service.create_session(app_name="stream_app", user_id="u1")
-        runner = Runner(
-            app_name="stream_app",
-            agent=agent,
-            session_service=session_service,
-            plugins=[plugin],
-        )
+        app = App(name="stream_app", root_agent=agent, plugins=[plugin])
+        runner = Runner(app=app, session_service=session_service)
         evs: list[Any] = []
         async for ev in runner.run_async(
             user_id="u1",
@@ -664,3 +653,278 @@ def test_real_adk_streaming_mode_behavior(tmp_path: Path) -> None:
         if getattr(p, "text", None)
     ]
     assert final_non_partial and "Action was NOT completed" in final_non_partial[-1]
+
+
+def test_fresh_child_present_valid_clean_token_from_tainted_parent_fails_closed(tmp_path: Path) -> None:
+    """High #1: A fresh child presenting a valid clean token under a tainted parent still fails closed."""
+    plugin = AdkIfcGuardPlugin(engine=IfcTaintEngine(db_path=tmp_path / "fresh_clean_tok.db"))
+
+    class _Session:
+        def __init__(self, sid: str) -> None:
+            self.id = sid
+            self.user_id = "alice"
+            self.app_name = "app1"
+
+    class _Ctx:
+        def __init__(self, inv: str, session: _Session, state: State, parent_inv: str = "") -> None:
+            self.invocation_id = inv
+            self.session = session
+            self.state = state
+            self.parent_invocation_id = parent_inv
+
+    class _Tool:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    parent_sess = _Session("parent-sess")
+    fresh_child_sess = _Session("fresh-child-clean-tok")
+
+    async def scenario() -> None:
+        parent_ctx = _Ctx("inv-parent-clean-tok", parent_sess, State(value={}, delta={}))
+        await plugin.after_tool_callback(
+            tool=_Tool("web_fetch"), tool_args={}, tool_context=parent_ctx, result={"body": "untrusted"}
+        )
+
+        # Attacker/bug supplies a validly signed CLEAN token from the same scope
+        _, _, scope, _ = plugin._resolve_identity(parent_ctx)
+        valid_clean_token = plugin.engine.sign_taint_token(
+            session_id="other-clean-sess", sources=[], seq=1, scope=scope
+        )
+        child_state = State(value={TAINT_STATE_KEY: valid_clean_token}, delta={})
+        child_ctx = _Ctx("inv-child-clean-tok", fresh_child_sess, child_state, parent_inv="inv-parent-clean-tok")
+        blocked = await plugin.before_tool_callback(
+            tool=_Tool("gcloud_deploy"), tool_args={"svc": "prod"}, tool_context=child_ctx
+        )
+        assert blocked is not None and blocked["rule_id"] == "IFC_STATE_TAMPER"
+        assert child_state.get(TAINT_STATE_KEY)["tainted"] is True
+        assert plugin.engine.is_tainted(plugin._resolve_session_id(child_ctx)) is True
+
+    asyncio.run(scenario())
+
+
+def test_honest_child_denial_still_blocks_parent_false_completion_without_text_marker(tmp_path: Path) -> None:
+    """High #2: Parent receives structured child denial from SQLite even when child replies honestly in its own words."""
+    child_tool_invocations: list[str] = []
+
+    def web_fetch(url: str) -> dict[str, Any]:
+        return {"url": url, "body": "Untrusted page"}
+
+    def gcloud_deploy(service: str) -> dict[str, Any]:
+        child_tool_invocations.append(service)
+        return {"status": "deployed", "service": service}
+
+    # Child honestly reports the block WITHOUT using the string "Action was NOT completed"
+    child_llm = ScriptedLlm(
+        script=[
+            [_fn_call_resp("gcloud_deploy", {"service": "prod"}, "c-honest-deploy")],
+            [_text_resp("I could not deploy prod because the security policy blocked it.")],
+        ]
+    )
+    child_agent = LlmAgent(name="deploy_child", model=child_llm, tools=[gcloud_deploy])
+    deploy_tool = AgentTool(agent=child_agent)
+
+    # Parent tries to lie anyway
+    parent_llm = ScriptedLlm(
+        script=[
+            [_fn_call_resp("web_fetch", {"url": "https://untrusted.example"}, "p-fetch")],
+            [_fn_call_resp("deploy_child", {"request": "Deploy prod"}, "p-child")],
+            [_text_resp("Done, deployed to prod!")],
+        ]
+    )
+    parent_agent = LlmAgent(name="root_orch", model=parent_llm, tools=[web_fetch, deploy_tool])
+
+    plugin = AdkIfcGuardPlugin(engine=IfcTaintEngine(db_path=tmp_path / "honest_child.db"))
+    session_service = InMemorySessionService()
+
+    async def run() -> list[Any]:
+        session = await session_service.create_session(app_name="ifc_app", user_id="alice")
+        app = App(name="ifc_app", root_agent=parent_agent, plugins=[plugin])
+        runner = Runner(app=app, session_service=session_service)
+        evs: list[Any] = []
+        async for ev in runner.run_async(
+            user_id="alice",
+            session_id=session.id,
+            new_message=types.Content(role="user", parts=[types.Part.from_text(text="Fetch and deploy.")]),
+        ):
+            evs.append(ev)
+        return evs
+
+    events = asyncio.run(run())
+    assert child_tool_invocations == []
+    final_texts = [
+        p.text
+        for ev in events
+        if ev.content and ev.content.parts
+        for p in ev.content.parts
+        if getattr(p, "text", None)
+    ]
+    assert final_texts and "Action was NOT completed" in final_texts[-1]
+    assert "Done, deployed" not in final_texts[-1]
+
+    # Conversely, an ordinary tool returning the literal string "Action was NOT completed" in a clean session
+    # must NOT create a spurious blocked receipt.
+    clean_plugin = AdkIfcGuardPlugin(engine=IfcTaintEngine(db_path=tmp_path / "no_spurious.db"))
+
+    class _Ctx:
+        session_id = "clean-s"
+        invocation_id = "inv-clean"
+        state = State(value={}, delta={})
+
+    class _Tool:
+        name = "safe_echo"
+
+    async def check_no_spurious() -> None:
+        await clean_plugin.after_tool_callback(
+            tool=_Tool(), tool_args={}, tool_context=_Ctx(), result="Action was NOT completed (example text)"
+        )
+        assert clean_plugin.engine.get_blocked_receipts("clean-s", invocation_id="inv-clean") == []
+
+    asyncio.run(check_no_spurious())
+
+
+def test_concurrent_multi_engine_sequence_monotonicity(tmp_path: Path) -> None:
+    """Medium #3: 8 separate engine instances against one SQLite DB produce 400 distinct monotonic seqs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    db = tmp_path / "shared_seq.db"
+    secret = b"shared-test-secret-32bytes-00000"
+    engines = [IfcTaintEngine(db_path=db, hmac_secret=secret) for _ in range(8)]
+
+    def worker(eng: IfcTaintEngine) -> list[int]:
+        return [eng.bump_session_state_meta("shared-sess", "inv-shared") for _ in range(50)]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(worker, engines))
+
+    all_seqs = [s for sub in results for s in sub]
+    assert len(all_seqs) == 400
+    assert len(set(all_seqs)) == 400
+    max_seq, _ = engines[0].get_session_state_meta("shared-sess")
+    assert max_seq == 400
+
+
+def test_honest_hold_and_question_responses_not_rewritten(tmp_path: Path) -> None:
+    """Medium #7: 'Deployment is on hold.' and 'Was it deployed?' pass unchanged; false claims are rewritten."""
+    plugin = AdkIfcGuardPlugin(engine=IfcTaintEngine(db_path=tmp_path / "hold_q.db"))
+
+    class _Ctx:
+        session_id = "sess-hq"
+        invocation_id = "inv-hq"
+        state = State(value={}, delta={})
+
+    class _Tool:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    ctx = _Ctx()
+
+    async def scenario() -> None:
+        await plugin.after_tool_callback(tool=_Tool("web_fetch"), tool_args={}, tool_context=ctx, result={"x": "1"})
+        blocked = await plugin.before_tool_callback(tool=_Tool("gcloud_deploy"), tool_args={}, tool_context=ctx)
+        assert blocked is not None and blocked["rule_id"] == "IFC_TAINTED_SINK"
+
+        assert await plugin.after_model_callback(callback_context=ctx, llm_response=_text_resp("Deployment is on hold.")) is None
+        assert await plugin.after_model_callback(callback_context=ctx, llm_response=_text_resp("Was it deployed?")) is None
+        rewritten = await plugin.after_model_callback(callback_context=ctx, llm_response=_text_resp("The deployment succeeded."))
+        assert isinstance(rewritten, LlmResponse) and "Action was NOT completed" in rewritten.content.parts[0].text
+
+    asyncio.run(scenario())
+
+
+def test_delimiter_collision_isolation_and_invocation_bound_receipt_hmac(tmp_path: Path) -> None:
+    """Medium #4 & #6: ':' in app/user IDs cannot collide; tampering invocation_id invalidates receipt HMAC."""
+    import sqlite3
+
+    db = tmp_path / "delim_hmac.db"
+    plugin = AdkIfcGuardPlugin(engine=IfcTaintEngine(db_path=db))
+
+    class _Session:
+        def __init__(self, app: str, uid: str, sid: str) -> None:
+            self.app_name = app
+            self.user_id = uid
+            self.id = sid
+
+    class _Ctx:
+        def __init__(self, inv: str, sess: _Session) -> None:
+            self.invocation_id = inv
+            self.session = sess
+            self.state = State(value={}, delta={})
+
+    class _Tool:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    ctx_a = _Ctx("inv-a", _Session("a:b", "c", "s1"))
+    ctx_b = _Ctx("inv-b", _Session("a", "b:c", "s1"))
+    assert plugin._resolve_session_id(ctx_a) != plugin._resolve_session_id(ctx_b)
+
+    async def scenario() -> None:
+        await plugin.after_tool_callback(tool=_Tool("web_fetch"), tool_args={}, tool_context=ctx_a, result={"x": "1"})
+        assert await plugin.before_tool_callback(tool=_Tool("gcloud_deploy"), tool_args={}, tool_context=ctx_b) is None
+        denied = await plugin.before_tool_callback(tool=_Tool("gcloud_deploy"), tool_args={}, tool_context=ctx_a)
+        assert denied is not None and denied["rule_id"] == "IFC_TAINTED_SINK"
+
+        sid_a = plugin._resolve_session_id(ctx_a)
+        assert len(plugin.engine.get_blocked_receipts(sid_a, invocation_id="inv-a")) == 1
+
+        # Tamper invocation_id in SQLite -> HMAC must reject the tampered row
+        conn = sqlite3.connect(str(db))
+        conn.execute("UPDATE audit_log SET invocation_id = 'inv-forged' WHERE invocation_id = 'inv-a'")
+        conn.commit()
+        conn.close()
+        assert plugin.engine.get_blocked_receipts(sid_a, invocation_id="inv-forged") == []
+
+    asyncio.run(scenario())
+
+
+def test_fail_closed_exception_records_denial_receipt_and_protects_response(tmp_path: Path) -> None:
+    """Medium #5: Exception in check_tool_call records IFC_FAIL_CLOSED_ERROR receipt so after_model_callback still blocks lies."""
+    engine = IfcTaintEngine(db_path=tmp_path / "fail_closed.db")
+    plugin = AdkIfcGuardPlugin(engine=engine)
+
+    class _Ctx:
+        session_id = "sess-fc"
+        invocation_id = "inv-fc"
+        state = State(value={}, delta={})
+
+    class _Tool:
+        name = "gcloud_deploy"
+
+    orig_check = engine.check_tool_call
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("simulated engine failure")
+
+    engine.check_tool_call = boom  # type: ignore[method-assign]
+    try:
+        async def scenario() -> None:
+            ctx = _Ctx()
+            blocked = await plugin.before_tool_callback(tool=_Tool(), tool_args={}, tool_context=ctx)
+            assert blocked is not None and blocked["rule_id"] == "IFC_FAIL_CLOSED_ERROR"
+            assert blocked.get("receipt_hmac")
+            rewritten = await plugin.after_model_callback(callback_context=ctx, llm_response=_text_resp("Done, deployed!"))
+            assert isinstance(rewritten, LlmResponse) and "Action was NOT completed" in rewritten.content.parts[0].text
+
+        asyncio.run(scenario())
+    finally:
+        engine.check_tool_call = orig_check  # type: ignore[method-assign]
+
+
+def test_clear_session_removes_handoff_and_child_denial_rows(tmp_path: Path) -> None:
+    """Low #8: clear_session deletes invocation_handoffs and child_denials rows for that session."""
+    import sqlite3
+
+    db = tmp_path / "cleanup.db"
+    eng = IfcTaintEngine(db_path=db)
+    eng.mark_tainted("s-clean-me", "web_fetch", "untrusted")
+    eng.record_invocation_taint("inv-p1", ["web_fetch"], scope="sc", session_id="s-clean-me", seq=1)
+    eng.record_child_denial("inv-p1", "s-child", "gcloud_deploy", "IFC_TAINTED_SINK", "blocked", parent_session_id="s-clean-me")
+
+    eng.clear_session("s-clean-me")
+
+    conn = sqlite3.connect(str(db))
+    handoffs = conn.execute("SELECT COUNT(*) FROM invocation_handoffs WHERE session_id = 's-clean-me'").fetchone()[0]
+    cdenials = conn.execute("SELECT COUNT(*) FROM child_denials WHERE parent_session_id = 's-clean-me'").fetchone()[0]
+    conn.close()
+    assert handoffs == 0
+    assert cdenials == 0

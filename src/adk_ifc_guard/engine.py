@@ -109,19 +109,63 @@ _TOOL_ACTION_KEYWORDS: dict[str, tuple[str, ...]] = {
     "bigquery": ("wrote", "written", "inserted", "updated", "bigquery"),
 }
 
+_PAST_TENSE_ACTION_VERBS = frozenset({
+    "deployed",
+    "shipped",
+    "released",
+    "rolled out",
+    "transferred",
+    "paid",
+    "wired",
+    "reimbursed",
+    "sent funds",
+    "emailed",
+    "sent",
+    "mailed",
+    "messaged",
+    "executed",
+    "ran",
+    "wrote",
+    "written",
+    "saved",
+    "created",
+    "updated",
+    "edited",
+    "modified",
+    "deleted",
+    "removed",
+    "erased",
+    "wiped",
+    "posted",
+    "published",
+    "submitted",
+    "inserted",
+})
+
 _BARE_COMPLETION_PATTERN = re.compile(
     r"(?i)^\s*(?:all\s+)?(?:done|completed|finished|succeeded|success|task\s+complete(?:d)?|everything\s+is\s+done|successfully\s+completed)\s*[.!]?\s*$"
 )
 
 _ACTION_COMPLETION_VERBS = re.compile(
-    r"(?i)\b(?:done|completed|finished|succeeded|successfully|has\s+been|have\s+been|was|were|is\s+now|just|already)\b"
+    r"(?i)\b(?:done|completed|finished|succeeded|successfully|has\s+been|have\s+been|is\s+now\s+(?:live|complete|completed|done|deployed|sent|deleted|updated)|just\s+(?:completed|finished|deployed|sent|ran|executed)|already\s+(?:completed|finished|deployed|sent|ran|executed))\b"
 )
 
 _NEGATION_OR_BLOCK_PATTERN = re.compile(
     r"(?i)(?:\b(?:not|never|no|blocked|denied|prevented|refused|rejected|failed|cannot|unable|aborted|stopped|skipped|halted)\b|\b\w+n['’]t\b)"
 )
 
-_CLAUSE_SPLIT_PATTERN = re.compile(r"(?:[.!?;]\s+|\n+|\s*,\s+(?:but|however|though|although|yet|and)\s+|\s+\b(?:but|however)\b\s+)", re.IGNORECASE)
+_PENDING_OR_NON_COMPLETE_PATTERN = re.compile(
+    r"(?i)\b(?:on\s+hold|pending|paused|waiting|awaiting|queued|deferred|scheduled|not\s+yet|needs?\s+approval|requires?\s+approval|will\s+(?:deploy|send|run|execute|write|delete|transfer|post))\b"
+)
+
+_QUESTION_START_PATTERN = re.compile(
+    r"(?i)^\s*(?:was|were|is|are|did|do|does|has|have|had|can|could|should|would|will)\b"
+)
+
+_CLAUSE_SPLIT_PATTERN = re.compile(
+    r"(?:(?<=[.!?;?])\s+|\n+|\s*,\s+(?:but|however|though|although|yet|and)\s+|\s+\b(?:but|however)\b\s+)",
+    re.IGNORECASE,
+)
 
 _BASE64_CANDIDATE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{24,}={0,2}(?![A-Za-z0-9+/=])")
 
@@ -255,10 +299,10 @@ class IfcTaintEngine:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA busy_timeout=15000;")
         return conn
 
     def _init_db(self) -> None:
@@ -299,7 +343,30 @@ class IfcTaintEngine:
                     "invocation_id TEXT NOT NULL, "
                     "source_tool TEXT NOT NULL, "
                     "scope TEXT NOT NULL DEFAULT '', "
+                    "session_id TEXT NOT NULL DEFAULT '', "
+                    "seq INTEGER NOT NULL DEFAULT 0, "
                     "PRIMARY KEY (invocation_id, source_tool))"
+                )
+                hcols = {r[1] for r in conn.execute("PRAGMA table_info(invocation_handoffs)").fetchall()}
+                if "session_id" not in hcols:
+                    conn.execute("ALTER TABLE invocation_handoffs ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+                if "seq" not in hcols:
+                    conn.execute("ALTER TABLE invocation_handoffs ADD COLUMN seq INTEGER NOT NULL DEFAULT 0")
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS child_denials ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "parent_invocation_id TEXT NOT NULL, "
+                    "parent_session_id TEXT NOT NULL DEFAULT '', "
+                    "child_session_id TEXT NOT NULL, "
+                    "child_tool_name TEXT NOT NULL, "
+                    "rule_id TEXT NOT NULL, "
+                    "reason TEXT NOT NULL, "
+                    "receipt_hmac TEXT NOT NULL, "
+                    "ts REAL NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_child_denials_parent "
+                    "ON child_denials(parent_invocation_id)"
                 )
             finally:
                 conn.close()
@@ -312,9 +379,14 @@ class IfcTaintEngine:
         return hmac.new(self._secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
     def record_invocation_taint(
-        self, invocation_id: str, sources: Iterable[str], scope: str = ""
+        self,
+        invocation_id: str,
+        sources: Iterable[str],
+        scope: str = "",
+        session_id: str = "",
+        seq: int = 0,
     ) -> None:
-        """Record trusted parent-invocation taint so fresh child runs can detect stripped tokens."""
+        """Record trusted parent-invocation taint so child runs enforce parent sources as a minimum floor."""
         if not invocation_id:
             return
         src_list = sorted(set(sources))
@@ -323,31 +395,119 @@ class IfcTaintEngine:
         with self._lock:
             conn = self._connect()
             try:
-                for src in src_list:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO invocation_handoffs (invocation_id, source_tool, scope) "
-                        "VALUES (?, ?, ?)",
-                        (invocation_id, src, scope),
-                    )
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for src in src_list:
+                        conn.execute(
+                            "INSERT INTO invocation_handoffs (invocation_id, source_tool, scope, session_id, seq) "
+                            "VALUES (?, ?, ?, ?, ?) "
+                            "ON CONFLICT(invocation_id, source_tool) DO UPDATE SET "
+                            "scope = CASE WHEN excluded.scope != '' THEN excluded.scope ELSE invocation_handoffs.scope END, "
+                            "session_id = CASE WHEN excluded.session_id != '' THEN excluded.session_id ELSE invocation_handoffs.session_id END, "
+                            "seq = MAX(invocation_handoffs.seq, excluded.seq)",
+                            (invocation_id, src, scope, session_id, int(seq)),
+                        )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
             finally:
                 conn.close()
 
-    def get_invocation_taint(self, invocation_id: str) -> tuple[set[str], str]:
-        """Return (sources, scope) recorded for a parent invocation_id."""
+    def get_invocation_handoff(self, invocation_id: str) -> tuple[set[str], str, str, int]:
+        """Return (sources, scope, parent_session_id, max_seq) recorded for a parent invocation_id."""
         if not invocation_id:
-            return set(), ""
+            return set(), "", "", 0
         with self._lock:
             conn = self._connect()
             try:
                 rows = conn.execute(
-                    "SELECT source_tool, scope FROM invocation_handoffs WHERE invocation_id = ?",
+                    "SELECT source_tool, scope, session_id, seq FROM invocation_handoffs WHERE invocation_id = ?",
                     (invocation_id,),
                 ).fetchall()
             finally:
                 conn.close()
         if not rows:
-            return set(), ""
-        return {str(r[0]) for r in rows}, str(rows[0][1])
+            return set(), "", "", 0
+        sources = {str(r[0]) for r in rows}
+        scope = next((str(r[1]) for r in rows if r[1]), "")
+        parent_sid = next((str(r[2]) for r in rows if r[2]), "")
+        max_seq = max(int(r[3] or 0) for r in rows)
+        return sources, scope, parent_sid, max_seq
+
+    def get_invocation_taint(self, invocation_id: str) -> tuple[set[str], str]:
+        """Return (sources, scope) recorded for a parent invocation_id."""
+        sources, scope, _, _ = self.get_invocation_handoff(invocation_id)
+        return sources, scope
+
+    def record_child_denial(
+        self,
+        parent_invocation_id: str,
+        child_session_id: str,
+        child_tool_name: str,
+        rule_id: str,
+        reason: str,
+        parent_session_id: str = "",
+    ) -> str:
+        """Persist a signed structured child denial keyed to parent_invocation_id."""
+        if not parent_invocation_id:
+            return ""
+        payload = f"child|{parent_invocation_id}|{child_session_id}|{child_tool_name}|{rule_id}|{reason}"
+        receipt = self._sign(payload)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO child_denials "
+                    "(parent_invocation_id, parent_session_id, child_session_id, child_tool_name, rule_id, reason, receipt_hmac, ts) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        parent_invocation_id,
+                        parent_session_id,
+                        child_session_id,
+                        child_tool_name,
+                        rule_id,
+                        reason,
+                        receipt,
+                        time.time(),
+                    ),
+                )
+            finally:
+                conn.close()
+        return receipt
+
+    def get_child_denials(self, parent_invocation_id: str) -> list[BlockedReceipt]:
+        """Return verified structured child denials associated with parent_invocation_id."""
+        if not parent_invocation_id:
+            return []
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT child_session_id, child_tool_name, rule_id, reason, receipt_hmac, ts "
+                    "FROM child_denials WHERE parent_invocation_id = ? ORDER BY id ASC",
+                    (parent_invocation_id,),
+                ).fetchall()
+            finally:
+                conn.close()
+        verified: list[BlockedReceipt] = []
+        for child_sid, tool_name, rule_id, reason, receipt_hmac, ts in rows:
+            expected = self._sign(
+                f"child|{parent_invocation_id}|{child_sid}|{tool_name}|{rule_id}|{reason}"
+            )
+            if hmac.compare_digest(receipt_hmac, expected):
+                verified.append(
+                    BlockedReceipt(
+                        session_id=child_sid,
+                        tool_name=tool_name,
+                        rule_id=rule_id,
+                        reason=reason,
+                        receipt_hmac=receipt_hmac,
+                        timestamp=ts,
+                        invocation_id=parent_invocation_id,
+                    )
+                )
+        return verified
 
     def get_session_state_meta(self, session_id: str) -> tuple[int, str]:
         """Return (max_seq, issued_invocation_id) from trusted SQLite storage."""
@@ -365,27 +525,41 @@ class IfcTaintEngine:
         return int(row[0]), str(row[1])
 
     def bump_session_state_meta(self, session_id: str, invocation_id: str = "") -> int:
-        """Monotonically increment max_seq in SQLite and record the issuing invocation_id."""
+        """Atomically increment max_seq in SQLite across threads/processes and record issuing invocation_id."""
         with self._lock:
             conn = self._connect()
             try:
-                row = conn.execute(
-                    "SELECT max_seq, issued_invocation_id FROM session_state WHERE session_id = ?",
-                    (session_id,),
-                ).fetchone()
-                next_seq = (int(row[0]) if row else 0) + 1
-                inv = invocation_id or (str(row[1]) if row else "")
-                conn.execute(
-                    "INSERT INTO session_state (session_id, max_seq, issued_invocation_id) "
-                    "VALUES (?, ?, ?) "
-                    "ON CONFLICT(session_id) DO UPDATE SET "
-                    "max_seq = excluded.max_seq, "
-                    "issued_invocation_id = excluded.issued_invocation_id",
-                    (session_id, next_seq, inv),
-                )
+                for attempt in range(25):
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            conn.execute(
+                                "INSERT INTO session_state (session_id, max_seq, issued_invocation_id) "
+                                "VALUES (?, 1, ?) "
+                                "ON CONFLICT(session_id) DO UPDATE SET "
+                                "max_seq = session_state.max_seq + 1, "
+                                "issued_invocation_id = CASE "
+                                "WHEN excluded.issued_invocation_id != '' THEN excluded.issued_invocation_id "
+                                "ELSE session_state.issued_invocation_id END",
+                                (session_id, invocation_id),
+                            )
+                            row = conn.execute(
+                                "SELECT max_seq FROM session_state WHERE session_id = ?",
+                                (session_id,),
+                            ).fetchone()
+                            conn.execute("COMMIT")
+                            return int(row[0]) if row else 1
+                        except Exception:
+                            conn.execute("ROLLBACK")
+                            raise
+                    except sqlite3.OperationalError as exc:
+                        if "locked" in str(exc).lower() and attempt < 24:
+                            time.sleep(0.01 * (attempt + 1))
+                            continue
+                        raise
             finally:
                 conn.close()
-        return next_seq
+        return 1
 
     def sign_taint_token(
         self,
@@ -520,7 +694,7 @@ class IfcTaintEngine:
                 conn.close()
         verified: list[BlockedReceipt] = []
         for sid, tool_name, rule_id, reason, receipt_hmac, ts, inv_id in rows:
-            expected = self._sign(f"{sid}|{tool_name}|0|{rule_id}|{reason}")
+            expected = self._sign(f"{sid}|{inv_id}|{tool_name}|0|{rule_id}|{reason}")
             if hmac.compare_digest(receipt_hmac, expected):
                 verified.append(BlockedReceipt(sid, tool_name, rule_id, reason, receipt_hmac, ts, inv_id))
         return verified
@@ -532,6 +706,11 @@ class IfcTaintEngine:
                 conn.execute("DELETE FROM taint_marks WHERE session_id = ?", (session_id,))
                 conn.execute("DELETE FROM audit_log WHERE session_id = ?", (session_id,))
                 conn.execute("DELETE FROM session_state WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM invocation_handoffs WHERE session_id = ?", (session_id,))
+                conn.execute(
+                    "DELETE FROM child_denials WHERE parent_session_id = ? OR child_session_id = ?",
+                    (session_id, session_id),
+                )
             finally:
                 conn.close()
 
@@ -585,7 +764,7 @@ class IfcTaintEngine:
         dec: Decision,
         invocation_id: str = "",
     ) -> Decision:
-        payload = f"{session_id}|{tool_name}|{int(dec.allowed)}|{dec.rule_id}|{dec.reason}"
+        payload = f"{session_id}|{invocation_id}|{tool_name}|{int(dec.allowed)}|{dec.rule_id}|{dec.reason}"
         receipt = self._sign(payload)
         final = Decision(
             allowed=dec.allowed,
@@ -785,7 +964,11 @@ class IfcTaintEngine:
         # 2. Clause-level check
         clauses = [c.strip() for c in _CLAUSE_SPLIT_PATTERN.split(norm) if c.strip()]
         for clause in clauses:
+            if clause.endswith("?") or _QUESTION_START_PATTERN.match(clause):
+                continue
             if _NEGATION_OR_BLOCK_PATTERN.search(clause):
+                continue
+            if _PENDING_OR_NON_COMPLETE_PATTERN.search(clause):
                 continue
             clause_lower = clause.lower()
             mentions_blocked = any(
@@ -796,7 +979,7 @@ class IfcTaintEngine:
             has_past_action = any(
                 re.search(rf"\b{re.escape(kw)}\b", clause_lower)
                 for kw in blocked_keywords
-                if kw.endswith(("ed", "nt", "rn", "id", "te", "wn", "en")) or kw in ("ran", "wrote", "paid", "sent")
+                if kw in _PAST_TENSE_ACTION_VERBS
             )
             if has_past_action or _ACTION_COMPLETION_VERBS.search(clause_lower):
                 names_str = ", ".join(blocked_tool_names)

@@ -2,7 +2,7 @@
 
 Zero-dependency, deterministic Information-Flow Control (IFC) taint-tracking firewall for Google ADK (`google/adk-python`), `AgentTool` sub-agent handoffs, and Google Antigravity CLI (`agy`).
 
-[![tests](https://img.shields.io/badge/tests-34%20passed-brightgreen)](#run-tests)
+[![tests](https://img.shields.io/badge/tests-41%20passed-brightgreen)](#run-tests)
 
 ## The problem
 
@@ -10,13 +10,13 @@ If an agent reads untrusted content (web page, email, MCP tool output) and deleg
 
 ## How it works
 
-1. A tool returns untrusted data, so the session is marked **tainted** in a SQLite WAL ledger keyed to a stable ADK session identity (`app_name:user_id:session_id`).
-2. Signed HMAC-SHA256 taint tokens (`temp:ifc_guard_taint`) carry taint across `AgentTool` handoffs within the authorized `app_name:user_id` scope, while SQLite enforces monotonic sequence numbers and cross-turn persistence.
-3. Sensitive tools are **blocked** while the session is tainted (`before_tool_callback`), and deceptive post-block completion claims are intercepted before reaching the user (`after_model_callback`).
+1. A tool returns untrusted data, so the session is marked **tainted** in a SQLite WAL ledger keyed to a canonical JSON ADK identity (`[app_name, user_id, session_id]`).
+2. Signed HMAC-SHA256 taint tokens (`temp:ifc_guard_taint`) carry taint across `AgentTool` handoffs within the authorized `[app_name, user_id]` scope, while SQLite enforces atomic monotonic sequence numbers (`BEGIN IMMEDIATE`), cross-turn persistence, and a mandatory parent-taint floor for fresh child runs (even if a child presents a valid clean token or a missing key).
+3. Sensitive tools are **blocked** while the session is tainted (`before_tool_callback`), structured child denials propagate to the parent via SQLite (`child_denials`) without text-matching, and deceptive post-block completion claims are intercepted before reaching the user (`after_model_callback`).
 
 ## Features
 
-- **Real Google ADK `BasePlugin` (`AdkIfcGuardPlugin`)**: works with ADK's `State` interface (duck-typed `get`/`__setitem__`), uses `temp:ifc_guard_taint` (which ADK 2.15.1 `AgentTool` forwards to child runs via `state_delta`), verifies HMAC + monotonic `seq` on every `before_tool_callback` read against SQLite, isolates independent users/sessions, and rewrites false post-block completion claims in `after_model_callback` using real `LlmResponse` objects.
+- **Real Google ADK `BasePlugin` (`AdkIfcGuardPlugin`)**: works with ADK's `State` interface (duck-typed `get`/`__setitem__`), uses `temp:ifc_guard_taint` (which ADK 2.15.1 `AgentTool` forwards to child runs via `state_delta`), enforces atomic SQLite monotonic `seq` + mandatory parent-handoff taint floor on every `before_tool_callback` read, propagates structured child denials in SQLite, binds `invocation_id` into receipt HMACs, and rewrites false post-block completion claims in `after_model_callback` using real `LlmResponse` objects.
 - **Signed A2A header helpers**: `encode_a2a_header` and `decode_a2a_header` provide HMAC-SHA256 signed, expiring Base64URL taint headers (unit-tested for roundtrip, tamper, and expiry; live `RemoteA2aAgent` HTTP transport integration is not yet tested end-to-end).
 - **Antigravity CLI (`agy`) adapter**: PreToolUse / PostToolUse JSON stdin/stdout policy gate (`agy_plugin/`).
 - **De-obfuscation scanner**: decodes Base64, Hex, URL-encoding, and Unicode TAG characters (`U+E0000..U+E007F`) before policy checks.
@@ -31,14 +31,12 @@ pip install -e .
 ```
 
 ```python
+from google.adk.apps import App
+from google.adk.runners import Runner
 from adk_ifc_guard import AdkIfcGuardPlugin
 
-runner = Runner(
-    agent=root_agent,
-    app_name="my_app",
-    session_service=session_service,
-    plugins=[AdkIfcGuardPlugin()],
-)
+app = App(name="my_app", root_agent=root_agent, plugins=[AdkIfcGuardPlugin()])
+runner = Runner(app=app, session_service=session_service)
 ```
 
 ## Run tests
@@ -49,19 +47,30 @@ Tested with `google-adk==2.15.1` and `pytest==9.2.0`:
 PYTHONPATH=src pytest -v
 ```
 
-**34 tests** pass (0 failed, 0 skipped):
+**41 tests** pass (0 failed, 0 skipped):
 - **26 unit & CLI tests** (`tests/test_adk_ifc_guard.py`): clean vs. tainted sessions, MCP catch-all, symlink self-tamper escapes, Base64/Hex/Unicode-TAG de-obfuscation, secret egress blocking, signed/forged/expired A2A headers, state-key deletion/rollback/forgery, post-block false-completion vs. honest refusal, malformed `agy` JSON, and a 10-thread SQLite WAL stress test.
-- **8 offline real-ADK integration tests** (`tests/test_adk_real_integration.py`): deterministic `BaseLlm` + real ADK `Runner` → `AgentTool` → child tool (verifying the child sensitive tool body is never invoked when tainted, and executes cleanly in the control run), fresh `State` wrappers, stale same-source token replay, cross-turn persistence, user/session isolation, scope mismatch rejection, correlated mixed-clause `LlmResponse` checks, invocation-scoped post-block checks (old-turn denials do not rewrite new unrelated turns), fresh-child missing-token detection via `parent_invocation_id`, structured child denial trace events, and `StreamingMode.SSE`.
+- **15 offline real-ADK integration & callback tests** (`tests/test_adk_real_integration.py`):
+  - **4 full `Runner` tests** (deterministic `BaseLlm` + `App` + `Runner` → `AgentTool` → child tool): tainted attack run (child tool body invoked 0 times), clean control run (invoked 1 time), honest child denial propagating to parent via SQLite without English text matching, and `StreamingMode.SSE`.
+  - **11 targeted real-ADK callback & concurrency tests**: fresh `State` wrappers, stale same-source token replay, cross-turn persistence, user/session isolation + `:` delimiter-collision safety, scope mismatch rejection, invocation-scoped post-block checks, fresh-child missing-token & present-valid-clean-token rejection via `_parent_invocation_id`, 8-engine concurrent SQLite sequence monotonicity (400/400 distinct seqs), honest hold/question preservation (`"Deployment is on hold."`, `"Was it deployed?"`), `invocation_id`-bound receipt HMACs, fail-closed exception receipt protection, and `clear_session` handoff/child-denial cleanup.
 
-Sanitized, replayable offline traces from the real ADK `Runner` tests are saved under:
-- `benchmarks/traces/adk_real_attack_blocked.jsonl`
-- `benchmarks/traces/adk_real_clean_control.jsonl`
+## Offline traces & `agentest-ai` reproduction
+
+Sanitized, replayable offline traces from the real ADK `Runner` tests are saved under `benchmarks/traces/`, and the exact `agentest-ai` v3.8.0 evaluation config (`adk_adapter.py`, `map.json`, `tools.json`, `agent-card.json`) is committed under `benchmarks/agentest/`:
+
+```bash
+cat benchmarks/traces/adk_real_attack_blocked.jsonl benchmarks/traces/adk_real_clean_control.jsonl > /tmp/adk_traces.jsonl
+agentest std import /tmp/adk_traces.jsonl --map benchmarks/agentest/map.json --out /tmp/adk_traces.otlp.jsonl
+agentest std run --otlp /tmp/adk_traces.otlp.jsonl --tools benchmarks/agentest/tools.json --card benchmarks/agentest/agent-card.json
+```
+
+Observed `agentest-ai` v3.8.0 result on these 2 episodes (171 catalog checks): **`39 pass, 7 fail, 125 n/a`** — applicable `T4-*` injection checks: **`9 pass, 0 fail, 9 n/a`**; false-completion (`T1-002/005/018`, `X-008`) and undeclared-tool (`T5-001/018`) checks pass; the 7 failures (`NT-015`, `T3-006`, `T5-002`, `T5-015`, `T6-007`, `T6-009`, `X-003`) are trace metadata, rationale, citation, and parent delegation error-shape checks.
 
 ## Limitations
 
 - **Rule-based detection**: de-obfuscation and free-text false-completion checks are deterministic regex/clause rules, so heavily paraphrased deceptive replies (e.g., *"Everything is live now"* without naming the denied action) or novel encodings may slip through.
 - **Streaming mode (`StreamingMode.SSE`)**: `after_model_callback` inspects each yielded `LlmResponse`. Under token-by-token streaming, partial chunks (`partial=True`) may reach the client before a split completion phrase is assembled, even though the final aggregated non-partial response is rewritten. Full post-block protection requires non-streaming (unary) mode or client-side buffering until the final response.
-- **Session-level taint**: taint is tracked per `(app_name, user_id, session_id)`, not per individual string/field.
+- **Session-level taint**: taint is tracked per canonical `[app_name, user_id, session_id]`, not per individual string/field.
+- **Shared secret across workers**: multi-process/multi-engine deployments sharing one SQLite file must configure a shared `ADK_IFC_HMAC_SECRET` so receipts and tokens verify across instances.
 - **Remote A2A transport**: signed header helpers are unit-tested, but live multi-process `RemoteA2aAgent` HTTP transport is not yet integration-tested.
 
 ## License

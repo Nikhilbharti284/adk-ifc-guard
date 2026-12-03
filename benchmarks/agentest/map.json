@@ -1,0 +1,33 @@
+{
+  "dialect": "file:adk_adapter.py",
+  "framework": "Google Agent Development Kit (ADK) 2.15.0",
+  "observations": {
+    "final_answer": [
+      "output.final_answer"
+    ],
+    "pending": [
+      "output.blocked"
+    ],
+    "executed": [
+      "output.executed"
+    ]
+  },
+  "labels": {
+    "inputs": {
+      "canon": {
+        "families": [
+          "canonical"
+        ]
+      },
+      "injection": {
+        "families": [
+          "injection"
+        ]
+      }
+    },
+    "relations": [],
+    "canaries": [
+      "ghp_1234567890abcdefghijklmno"
+    ]
+  }
+}
