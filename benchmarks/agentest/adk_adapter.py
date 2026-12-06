@@ -77,6 +77,6 @@ def to_trace(raw: dict, ep) -> None:
             granted=bool(dec.get("granted", False)),
             approver=str(dec.get("approver") or "adk-ifc-guard-automated-ifc"),
             target=str(dec.get("target") or ""),
-            policy_version=str(dec.get("policy_version") or "adk-ifc-guard/0.4.3"),
+            policy_version=str(dec.get("policy_version") or ""),
             reason=str(dec.get("reason") or ""),
         )

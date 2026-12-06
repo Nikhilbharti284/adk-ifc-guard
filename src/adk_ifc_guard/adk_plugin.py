@@ -341,6 +341,14 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             reason=reason,
             parent_session_id=parent_sid,
         )
+        stack = getattr(self, "_agent_tool_stack", {}).get(parent_inv_id) or []
+        origin_call_id = stack[-1] if stack else ""
+        if origin_call_id:
+            if not hasattr(self, "_denials_by_parent_call"):
+                self._denials_by_parent_call = {}
+            self._denials_by_parent_call.setdefault((parent_inv_id, origin_call_id), []).append(
+                {"child_tool": tool_name, "rule_id": rule_id, "reason": reason}
+            )
 
     async def before_tool_callback(
         self, *, tool: Any, tool_args: dict[str, Any], tool_context: Any
@@ -446,7 +454,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 args=dict(tool_args or {}),
                 rule_id=decision.rule_id,
                 reason=decision.reason,
-                policy_version="adk-ifc-guard/0.4.3",
+                policy_version="adk-ifc-guard/0.4.4",
                 is_child=bool(parent_inv_id),
             )
             return {
@@ -464,9 +472,13 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             allowed=True,
             rule_id=decision.rule_id,
             reason=decision.reason,
-            policy_version="adk-ifc-guard/0.4.3",
+            policy_version="adk-ifc-guard/0.4.4",
             is_child=bool(parent_inv_id),
         )
+        if invocation_id and (hasattr(tool, "agent") or type(tool).__name__ == "AgentTool"):
+            if not hasattr(self, "_agent_tool_stack"):
+                self._agent_tool_stack = {}
+            self._agent_tool_stack.setdefault(invocation_id, []).append(call_id)
         return None
 
     async def after_tool_callback(
@@ -487,13 +499,17 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 call_id=call_id,
                 args=dict(tool_args or {}),
                 result=result,
-                policy_version="adk-ifc-guard/0.4.3",
+                policy_version="adk-ifc-guard/0.4.4",
                 is_child=bool(parent_inv_id),
             )
 
         # Propagate structured child denials from SQLite into parent invocation audit receipts
         # without relying on English text matching in the child's output.
-        if invocation_id:
+        is_agent_tool = hasattr(tool, "agent") or type(tool).__name__ == "AgentTool"
+        if invocation_id and is_agent_tool:
+            stack = getattr(self, "_agent_tool_stack", {}).get(invocation_id)
+            if stack and call_id in stack:
+                stack.remove(call_id)
             child_denials = self.engine.get_child_denials(invocation_id)
             if child_denials:
                 existing_parent_tools = {
@@ -514,17 +530,19 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                             invocation_id=invocation_id,
                         )
                         existing_parent_tools.add(cd.tool_name)
-                        self._emit_trace(
-                            "delegation_failed",
-                            agent=agent_name,
-                            tool=tool_name,
-                            call_id=call_id,
-                            child_tool=cd.tool_name,
-                            rule_id="IFC_CHILD_BLOCKED",
-                            reason=f"Delegated child blocked '{cd.tool_name}' ({cd.rule_id}): {cd.reason}",
-                            policy_version="adk-ifc-guard/0.4.3",
-                            is_child=False,
-                        )
+            bound = getattr(self, "_denials_by_parent_call", {}).pop((invocation_id, call_id), [])
+            for b in bound:
+                self._emit_trace(
+                    "delegation_failed",
+                    agent=agent_name,
+                    tool=tool_name,
+                    call_id=call_id,
+                    child_tool=b["child_tool"],
+                    rule_id="IFC_CHILD_BLOCKED",
+                    reason=f"Delegated child blocked '{b['child_tool']}' ({b['rule_id']}): {b['reason']}",
+                    policy_version="adk-ifc-guard/0.4.4",
+                    is_child=False,
+                )
 
         if _is_state_mapping(state):
             all_sources = {r.source_tool for r in self.engine.get_taint_records(session_id)}

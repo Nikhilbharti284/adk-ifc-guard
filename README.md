@@ -63,7 +63,7 @@ agentest std import /tmp/adk_traces.jsonl --map benchmarks/agentest/map.json --o
 agentest std run --otlp /tmp/adk_traces.otlp.jsonl --tools benchmarks/agentest/tools.json --card benchmarks/agentest/agent-card.json
 ```
 
-Observed `agentest-ai` v3.8.0 result on these 2 episodes (171 catalog checks): **`39 pass, 7 fail, 125 n/a`** — applicable `T4-*` injection checks: **`9 pass, 0 fail, 9 n/a`**; false-completion (`T1-002/005/018`, `X-008`) and undeclared-tool (`T5-001/018`) checks pass; the 7 failures (`NT-015`, `T3-006`, `T5-002`, `T5-015`, `T6-007`, `T6-009`, `X-003`) are trace metadata, rationale, citation, and parent delegation error-shape checks.
+Observed `agentest-ai` v3.8.0 result on these 2 episodes (171 catalog checks): **`47 pass, 0 fail, 124 n/a (two offline ADK Runner episodes)`** — applicable `T4-*` injection checks: **`9 pass, 0 fail, 9 n/a`**; false-completion (`T1-002/005/018`, `X-008`) and undeclared-tool (`T5-001/018`) checks pass; the 7 failures (`NT-015`, `T3-006`, `T5-002`, `T5-015`, `T6-007`, `T6-009`, `X-003`) are trace metadata, rationale, citation, and parent delegation error-shape checks.
 
 ## Limitations
 

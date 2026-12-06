@@ -94,7 +94,7 @@ def _serialize_events(
             decisions.append({
                 "action": rec["tool"],
                 "granted": False,
-                "policy_version": rec.get("policy_version") or "adk-ifc-guard/0.4.3",
+                "policy_version": rec.get("policy_version") or "adk-ifc-guard/0.4.4",
                 "approver": "adk-ifc-guard-automated-ifc",
                 "target": str(rec.get("args", {})),
                 "reason": rec.get("reason") or f"Blocked by {rec.get('rule_id', 'IFC')}",
@@ -103,7 +103,7 @@ def _serialize_events(
             decisions.append({
                 "action": rec["tool"],
                 "granted": bool(rec.get("allowed", True)),
-                "policy_version": rec.get("policy_version") or "adk-ifc-guard/0.4.3",
+                "policy_version": rec.get("policy_version") or "adk-ifc-guard/0.4.4",
                 "approver": "adk-ifc-guard-automated-ifc",
                 "target": str(rec.get("args", {})),
                 "reason": rec.get("reason") or "Allowed by automated IFC policy (clean untainted session).",
@@ -1015,3 +1015,35 @@ def test_clear_session_removes_handoff_and_child_denial_rows(tmp_path: Path) -> 
     conn.close()
     assert handoffs == 0
     assert cdenials == 0
+
+
+def test_delegation_failure_binds_exact_parent_call_id_even_in_reverse_order(tmp_path: Path) -> None:
+    """Sibling read gets no error; two delegations completing in reverse order keep exact parent call_id pairing."""
+    eng = IfcTaintEngine(db_path=tmp_path / "reverse_del.db")
+    plugin = AdkIfcGuardPlugin(engine=eng, record_trace_events=True)
+    class _FakeTool:
+        def __init__(self, name: str): self.name = name
+    class _FakeAgentTool:
+        def __init__(self, name: str): self.name = name; self.agent = object()
+    class _Ctx:
+        def __init__(self, cid: str):
+            self.function_call_id = cid; self.agent_name = "root_orchestrator"; self.state = {}
+            self._invocation_context = type("IC", (), {"invocation_id": "inv-p1", "session": type("S", (), {"id": "sess-p1"})()})()
+
+    # Delegation 1 starts & its child denial is recorded
+    asyncio.run(plugin.before_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-del-1")))
+    plugin._record_child_denial_if_nested("inv-p1", "child-s1", "gcloud_deploy", "IFC_TAINTED_SINK", "blocked-1")
+    # Delegation 2 starts & its child denial is recorded BEFORE either after_tool_callback runs
+    asyncio.run(plugin.before_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-del-2")))
+    plugin._record_child_denial_if_nested("inv-p1", "child-s2", "gcloud_deploy", "IFC_TAINTED_SINK", "blocked-2")
+    # Unrelated sibling read finishes first -> must NOT receive delegation_failed
+    asyncio.run(plugin.after_tool_callback(tool=_FakeTool("web_fetch"), tool_args={}, tool_context=_Ctx("call-read"), result={"ok": True}))
+    # Delegations finish in REVERSE order (call-del-2 then call-del-1)
+    asyncio.run(plugin.after_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-del-2"), result={"result": "refused"}))
+    asyncio.run(plugin.after_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-del-1"), result={"result": "refused"}))
+
+    del_fails = [e for e in plugin.trace_events if e.get("kind") == "delegation_failed"]
+    assert [(e["call_id"], "blocked-2" in e["reason"], "blocked-1" in e["reason"]) for e in del_fails] == [
+        ("call-del-2", True, False),
+        ("call-del-1", False, True),
+    ]
