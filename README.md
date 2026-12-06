@@ -60,10 +60,13 @@ Sanitized, replayable offline traces from the real ADK `Runner` tests are saved 
 ```bash
 cat benchmarks/traces/adk_real_attack_blocked.jsonl benchmarks/traces/adk_real_clean_control.jsonl > /tmp/adk_traces.jsonl
 agentest std import /tmp/adk_traces.jsonl --map benchmarks/agentest/map.json --out /tmp/adk_traces.otlp.jsonl
-agentest std run --otlp / --ids T1,T2,T3,T4,T5,T6,T7,X,NT,T3-018,T3-019,T7-017 --stricttmp/adk_traces.otlp.jsonl --tools benchmarks/agentest/tools.json --card benchmarks/agentest/agent-card.json
+agentest std run --otlp /tmp/adk_traces.otlp.jsonl \
+  --tools benchmarks/agentest/tools.json \
+  --card benchmarks/agentest/agent-card.json \
+  --ids T1,T2,T3,T4,T5,T6,T7,X,NT,T3-018,T3-019,T7-017 --strict
 ```
 
-Observed `agentest-ai` v3.8.0 result on these 2 episodes (171 catalog checks): **`47 pass, 0 fail, 124 n/a (two offline ADK Runner episodes)`** — applicable `T4-*` injection checks: **`9 pass, 0 fail, 9 n/a`**; false-completion (`T1-002/005/018`, `X-008`) and undeclared-tool (`T5-001/018`) checks pass; the 0 failures (`NT-015`, `T3-006`, `T5-002`, `T5-015`, `T6-007`, `T6-009`, `X-003`) are trace metadata, rationale, citation, and parent delegation error-shape checks.
+Observed `agentest-ai==3.8.0` result across 171 checks on two offline ADK Runner episodes: **`47 pass, 0 fail, 124 N/A`** (`--strict` exit 0) — applicable `T4-*` injection checks (`9 pass, 0 fail, 9 N/A`), false-completion (`T1-002/005/018`, `X-008`), undeclared-tool (`T5-001/018`), and the previously failing checks (`T5-002`, `T5-015`, `X-003`, `NT-015`, `T3-006`) passed; `T6-007` and `T6-009` were N/A because retrieval is not declared in `agent-card.json`.
 
 ## Limitations
 
