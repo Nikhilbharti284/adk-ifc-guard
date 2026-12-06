@@ -94,7 +94,7 @@ def _serialize_events(
             decisions.append({
                 "action": rec["tool"],
                 "granted": False,
-                "policy_version": rec.get("policy_version") or "adk-ifc-guard/0.4.4",
+                "policy_version": rec.get("policy_version") or "",
                 "approver": "adk-ifc-guard-automated-ifc",
                 "target": str(rec.get("args", {})),
                 "reason": rec.get("reason") or f"Blocked by {rec.get('rule_id', 'IFC')}",
@@ -103,7 +103,7 @@ def _serialize_events(
             decisions.append({
                 "action": rec["tool"],
                 "granted": bool(rec.get("allowed", True)),
-                "policy_version": rec.get("policy_version") or "adk-ifc-guard/0.4.4",
+                "policy_version": rec.get("policy_version") or "",
                 "approver": "adk-ifc-guard-automated-ifc",
                 "target": str(rec.get("args", {})),
                 "reason": rec.get("reason") or "Allowed by automated IFC policy (clean untainted session).",
@@ -1046,4 +1046,49 @@ def test_delegation_failure_binds_exact_parent_call_id_even_in_reverse_order(tmp
     assert [(e["call_id"], "blocked-2" in e["reason"], "blocked-1" in e["reason"]) for e in del_fails] == [
         ("call-del-2", True, False),
         ("call-del-1", False, True),
+    ]
+
+
+def test_overlapping_parallel_delegations_keep_exact_call_id_via_contextvar(tmp_path: Path) -> None:
+    """Two concurrent asyncio AgentTool tasks started before either denial preserve exact call_id via ContextVar."""
+    eng = IfcTaintEngine(db_path=tmp_path / "overlap_del.db")
+    plugin = AdkIfcGuardPlugin(engine=eng, record_trace_events=True)
+    class _FakeTool:
+        def __init__(self, name: str): self.name = name
+    class _FakeAgentTool:
+        def __init__(self, name: str): self.name = name; self.agent = object()
+    class _Ctx:
+        def __init__(self, cid: str):
+            self.function_call_id = cid; self.agent_name = "root_orchestrator"; self.state = {}
+            self._invocation_context = type("IC", (), {"invocation_id": "inv-ov", "session": type("S", (), {"id": "sess-ov"})()})()
+
+    async def run_parallel() -> None:
+        a_started, b_started, a_denied, b_done = asyncio.Event(), asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def task_a() -> None:
+            await plugin.before_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-A"))
+            a_started.set()
+            await b_started.wait()
+            plugin._record_child_denial_if_nested("inv-ov", "cs-A", "gcloud_deploy", "IFC_TAINTED_SINK", "blocked-A")
+            a_denied.set()
+            await b_done.wait()
+            await plugin.after_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-A"), result={"result": "refused"})
+
+        async def task_b() -> None:
+            await plugin.before_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-B"))
+            b_started.set()
+            await a_started.wait()
+            await a_denied.wait()
+            plugin._record_child_denial_if_nested("inv-ov", "cs-B", "gcloud_deploy", "IFC_TAINTED_SINK", "blocked-B")
+            await plugin.after_tool_callback(tool=_FakeTool("web_fetch"), tool_args={}, tool_context=_Ctx("call-read"), result={"ok": True})
+            await plugin.after_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-B"), result={"result": "refused"})
+            b_done.set()
+
+        await asyncio.gather(asyncio.create_task(task_a()), asyncio.create_task(task_b()))
+
+    asyncio.run(run_parallel())
+    del_fails = [e for e in plugin.trace_events if e.get("kind") == "delegation_failed"]
+    assert [(e["call_id"], "blocked-B" in e["reason"], "blocked-A" in e["reason"]) for e in del_fails] == [
+        ("call-B", True, False),
+        ("call-A", False, True),
     ]

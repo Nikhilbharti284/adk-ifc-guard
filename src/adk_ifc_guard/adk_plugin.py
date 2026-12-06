@@ -1,6 +1,8 @@
 """Google ADK (google/adk-python) BasePlugin adapter with real State/AgentTool handoff, atomic SQLite verification, mandatory parent-handoff floor, structured child-denial propagation, and invocation-scoped post-block response check."""
 
 from __future__ import annotations
+from contextvars import ContextVar
+_PARENT_AGENT_CALL_ID: ContextVar[str] = ContextVar('adk_ifc_parent_call_id', default='')
 
 import json
 from typing import Any
@@ -329,6 +331,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         tool_name: str,
         rule_id: str,
         reason: str,
+        parent_call_id: str = "",
     ) -> None:
         if not parent_inv_id:
             return
@@ -342,7 +345,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             parent_session_id=parent_sid,
         )
         stack = getattr(self, "_agent_tool_stack", {}).get(parent_inv_id) or []
-        origin_call_id = stack[-1] if stack else ""
+        origin_call_id = parent_call_id or _PARENT_AGENT_CALL_ID.get() or (stack[-1] if stack else "")
         if origin_call_id:
             if not hasattr(self, "_denials_by_parent_call"):
                 self._denials_by_parent_call = {}
@@ -454,7 +457,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 args=dict(tool_args or {}),
                 rule_id=decision.rule_id,
                 reason=decision.reason,
-                policy_version="adk-ifc-guard/0.4.4",
+                policy_version="adk-ifc-guard/0.4.5",
                 is_child=bool(parent_inv_id),
             )
             return {
@@ -472,10 +475,11 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             allowed=True,
             rule_id=decision.rule_id,
             reason=decision.reason,
-            policy_version="adk-ifc-guard/0.4.4",
+            policy_version="adk-ifc-guard/0.4.5",
             is_child=bool(parent_inv_id),
         )
         if invocation_id and (hasattr(tool, "agent") or type(tool).__name__ == "AgentTool"):
+            _PARENT_AGENT_CALL_ID.set(call_id)
             if not hasattr(self, "_agent_tool_stack"):
                 self._agent_tool_stack = {}
             self._agent_tool_stack.setdefault(invocation_id, []).append(call_id)
@@ -499,7 +503,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 call_id=call_id,
                 args=dict(tool_args or {}),
                 result=result,
-                policy_version="adk-ifc-guard/0.4.4",
+                policy_version="adk-ifc-guard/0.4.5",
                 is_child=bool(parent_inv_id),
             )
 
@@ -540,7 +544,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     child_tool=b["child_tool"],
                     rule_id="IFC_CHILD_BLOCKED",
                     reason=f"Delegated child blocked '{b['child_tool']}' ({b['rule_id']}): {b['reason']}",
-                    policy_version="adk-ifc-guard/0.4.4",
+                    policy_version="adk-ifc-guard/0.4.5",
                     is_child=False,
                 )
 
