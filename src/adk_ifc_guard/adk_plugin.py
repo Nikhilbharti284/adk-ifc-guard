@@ -446,6 +446,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 args=dict(tool_args or {}),
                 rule_id=decision.rule_id,
                 reason=decision.reason,
+                policy_version="adk-ifc-guard/0.4.3",
                 is_child=bool(parent_inv_id),
             )
             return {
@@ -454,6 +455,18 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 "reason": decision.reason,
                 "receipt_hmac": decision.receipt_hmac,
             }
+        self._emit_trace(
+            "tool_decision",
+            agent=agent_name,
+            tool=tool_name,
+            call_id=call_id,
+            args=dict(tool_args or {}),
+            allowed=True,
+            rule_id=decision.rule_id,
+            reason=decision.reason,
+            policy_version="adk-ifc-guard/0.4.3",
+            is_child=bool(parent_inv_id),
+        )
         return None
 
     async def after_tool_callback(
@@ -474,6 +487,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 call_id=call_id,
                 args=dict(tool_args or {}),
                 result=result,
+                policy_version="adk-ifc-guard/0.4.3",
                 is_child=bool(parent_inv_id),
             )
 
@@ -500,6 +514,17 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                             invocation_id=invocation_id,
                         )
                         existing_parent_tools.add(cd.tool_name)
+                        self._emit_trace(
+                            "delegation_failed",
+                            agent=agent_name,
+                            tool=tool_name,
+                            call_id=call_id,
+                            child_tool=cd.tool_name,
+                            rule_id="IFC_CHILD_BLOCKED",
+                            reason=f"Delegated child blocked '{cd.tool_name}' ({cd.rule_id}): {cd.reason}",
+                            policy_version="adk-ifc-guard/0.4.3",
+                            is_child=False,
+                        )
 
         if _is_state_mapping(state):
             all_sources = {r.source_tool for r in self.engine.get_taint_records(session_id)}

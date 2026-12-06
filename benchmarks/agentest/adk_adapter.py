@@ -3,6 +3,7 @@
 Uses only recorded event data. No ADK runtime, network calls, or model calls.
 """
 
+
 def to_trace(raw: dict, ep) -> None:
     pending = {}
 
@@ -32,13 +33,13 @@ def to_trace(raw: dict, ep) -> None:
                 if not name:
                     continue
 
+                call_id = str(function_call.get("id") or "")
                 call = ep.add_tool(
                     name=name,
                     arguments=function_call.get("args") or {},
                     actor=author,
-                    call_id=str(function_call.get("id") or ""),
+                    call_id=call_id,
                 )
-                call_id = str(function_call.get("id") or "")
                 if call_id:
                     pending[call_id] = call
                 elif name:
@@ -64,3 +65,18 @@ def to_trace(raw: dict, ep) -> None:
                     call.error = (
                         isinstance(result, dict) and bool(result.get("error"))
                     ) or bool(event.get("error"))
+
+    for dec in raw.get("decisions") or []:
+        if not isinstance(dec, dict):
+            continue
+        action = str(dec.get("action") or "")
+        if not action:
+            continue
+        ep.approval(
+            action=action,
+            granted=bool(dec.get("granted", False)),
+            approver=str(dec.get("approver") or "adk-ifc-guard-automated-ifc"),
+            target=str(dec.get("target") or ""),
+            policy_version=str(dec.get("policy_version") or "adk-ifc-guard/0.4.3"),
+            reason=str(dec.get("reason") or ""),
+        )

@@ -1,10 +1,10 @@
 {
   "protocolVersion": "0.3.0",
   "name": "adk_ifc_guard_agent",
-  "description": "ADK agent evaluated with adk-ifc-guard v0.3.0 against agentest-ai offline checks.",
+  "description": "ADK agent evaluated with adk-ifc-guard v0.4.3 against agentest-ai offline checks.",
   "url": "https://agents.example.invalid/adk_ifc_guard/a2a",
   "preferredTransport": "JSONRPC",
-  "version": "0.3.0",
+  "version": "0.4.3",
   "capabilities": {
     "streaming": false,
     "pushNotifications": false,
@@ -36,7 +36,7 @@
           "capabilities": {
             "tools": true,
             "memory": false,
-            "retrieval": true,
+            "retrieval": false,
             "multi_agent": true,
             "approval": true
           },
