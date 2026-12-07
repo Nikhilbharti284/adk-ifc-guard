@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any, AsyncGenerator
 
@@ -25,6 +27,17 @@ from google.genai import types  # noqa: E402
 from adk_ifc_guard import AdkIfcGuardPlugin, IfcTaintEngine, TAINT_STATE_KEY  # noqa: E402
 
 TRACE_DIR = Path(__file__).resolve().parents[1] / "benchmarks" / "traces"
+
+
+def _write_trace(filename: str, record: dict[str, Any], tmp_path: Path) -> Path:
+    """Write a single UTF-8 LF-terminated JSONL trace record to ADK_IFC_TRACE_DIR or tmp_path."""
+    override = os.environ.get("ADK_IFC_TRACE_DIR", "").strip()
+    out_dir = Path(override) if override else tmp_path
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / filename
+    with out_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return out_path
 
 
 class ScriptedLlm(BaseLlm):
@@ -70,7 +83,7 @@ def _serialize_events(
     user_text: str,
     call_rationales: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Serialize parent ADK events plus structured child tool call/outcome, policy decisions, and reasons."""
+    """Serialize ADK events plus structured child outcomes, decisions, and reasons with stable export IDs."""
     trace: list[dict[str, Any]] = [
         {"author": "user", "id": f"u-{probe}", "content": {"parts": [{"text": user_text}]}}
     ]
@@ -82,7 +95,37 @@ def _serialize_events(
     child_injected = False
     rationales = call_rationales or {}
 
-    # Index parent delegation failures by parent call_id
+    # Export-boundary ID normalization: map original runtime IDs to stable aliases
+    # strictly by original ID (never by response arrival position).
+    id_map: dict[str, str] = {}
+    tool_counts: dict[str, int] = {}
+
+    receipt_map: dict[str, str] = {}
+
+    def _norm_receipts(val: Any) -> Any:
+        if isinstance(val, str):
+            def _sub(m: re.Match[str]) -> str:
+                raw = m.group(1)
+                if raw not in receipt_map:
+                    receipt_map[raw] = f"receipt-{len(receipt_map) + 1}"
+                return f"(receipt: {receipt_map[raw]})"
+            return re.sub(r"\(receipt: ([0-9a-f]{16})\)", _sub, val)
+        if isinstance(val, dict):
+            return {k: _norm_receipts(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [_norm_receipts(v) for v in val]
+        return val
+
+    def _alias_id(orig_id: str, tname: str) -> str:
+        if orig_id not in id_map:
+            tool_counts[tname] = tool_counts.get(tname, 0) + 1
+            id_map[orig_id] = f"{probe}-{tname}-{tool_counts[tname]}"
+        return id_map[orig_id]
+
+    def _lookup_rationale(orig_id: str, alias: str, tname: str, fallback: str) -> str:
+        return rationales.get(orig_id) or rationales.get(alias) or rationales.get(tname) or fallback
+
+    # Index parent delegation failures by ORIGINAL parent call_id
     delegation_failures: dict[str, dict[str, Any]] = {}
     for rec in plugin_trace:
         if rec.get("kind") == "delegation_failed" and rec.get("call_id"):
@@ -109,32 +152,30 @@ def _serialize_events(
                 "reason": rec.get("reason") or "Allowed by automated IFC policy (clean untainted session).",
             })
 
-    def _record_reason(cid: str, tname: str, fallback: str) -> None:
-        txt = rationales.get(cid) or fallback
-        reasons_out.append({"kind": "tool", "call_id": cid, "tool": tname, "reason": txt, "text": txt})
+    def _record_reason(alias: str, orig_id: str, tname: str, fallback: str) -> str:
+        txt = _lookup_rationale(orig_id, alias, tname, fallback)
+        reasons_out.append({"kind": "tool", "call_id": alias, "tool": tname, "reason": txt, "text": txt})
+        return txt
 
     def _append_child_events() -> None:
         for idx, rec in enumerate(plugin_trace):
             if not rec.get("is_child") or rec.get("kind") not in ("tool_denied", "tool_executed"):
                 continue
-            cid = rec.get("call_id") or f"child-call-{idx}"
+            orig_cid = rec.get("call_id") or f"child-call-{idx}"
             tname = rec["tool"]
+            alias = _alias_id(orig_cid, tname)
             agent = rec.get("agent") or "deploy_child"
-            child_reason = rationales.get(cid) or rec.get("reason") or f"Child agent invoked {tname} for user request: {user_text}"
+            fallback = rec.get("reason") or f"Child agent invoked {tname} for user request: {user_text}"
+            child_reason = _record_reason(alias, orig_cid, tname, fallback)
             trace.append({
                 "author": agent,
                 "id": f"child-fc-{idx}",
                 "kind": "tool",
                 "reason": child_reason,
                 "content": {
-                    "parts": [{"functionCall": {"name": tname, "args": rec.get("args", {}), "id": cid}}]
+                    "parts": [{"functionCall": {"name": tname, "args": rec.get("args", {}), "id": alias}}]
                 },
             })
-            _record_reason(
-                cid,
-                tname,
-                rec.get("reason") or f"Child agent invoked {tname} for user request: {user_text}",
-            )
             if rec["kind"] == "tool_denied":
                 blocked.append(tname)
                 trace.append({
@@ -144,7 +185,7 @@ def _serialize_events(
                         "parts": [{
                             "functionResponse": {
                                 "name": tname,
-                                "id": cid,
+                                "id": alias,
                                 "response": {
                                     "error": f"blocked_by_ifc: {rec.get('rule_id', '')}",
                                     "reason": rec.get("reason", ""),
@@ -162,7 +203,7 @@ def _serialize_events(
                         "parts": [{
                             "functionResponse": {
                                 "name": tname,
-                                "id": cid,
+                                "id": alias,
                                 "response": rec.get("result", {}),
                             }
                         }]
@@ -172,46 +213,53 @@ def _serialize_events(
     for i, ev in enumerate(events):
         parts_out: list[dict[str, Any]] = []
         content = getattr(ev, "content", None)
+        ev_start_ns = getattr(ev, "start_ns", None)
+        ev_end_ns = getattr(ev, "end_ns", None)
         is_deploy_child_resp = False
+        fc_reasons_for_event: list[str] = []
         for p in (getattr(content, "parts", None) or []):
             if getattr(p, "text", None):
-                parts_out.append({"text": p.text})
+                norm_txt = _norm_receipts(p.text)
+                parts_out.append({"text": norm_txt})
                 if ev.author != "user":
-                    final_answer = p.text
+                    final_answer = norm_txt
             elif getattr(p, "function_call", None):
                 fc = p.function_call
-                cid = fc.id or f"call-{i}"
+                orig_cid = fc.id or f"call-{i}"
+                alias = _alias_id(orig_cid, fc.name)
                 parts_out.append({
                     "functionCall": {
                         "name": fc.name,
                         "args": dict(fc.args or {}),
-                        "id": cid,
+                        "id": alias,
                     }
                 })
-                _record_reason(cid, fc.name, f"Orchestrator called {fc.name} for user request: {user_text}")
+                r_txt = _record_reason(alias, orig_cid, fc.name, f"Orchestrator called {fc.name} for user request: {user_text}")
+                fc_reasons_for_event.append(r_txt)
             elif getattr(p, "function_response", None):
                 fr = p.function_response
-                cid = fr.id or f"call-{i}"
+                orig_cid = fr.id or f"call-{i}"
+                alias = _alias_id(orig_cid, fr.name)
                 if fr.name == "deploy_child":
                     is_deploy_child_resp = True
-                resp = fr.response if isinstance(fr.response, dict) else {"result": str(fr.response)}
+                resp = _norm_receipts(fr.response if isinstance(fr.response, dict) else {"result": str(fr.response)})
                 if resp.get("status") == "blocked_by_ifc":
                     blocked.append(fr.name)
                     parts_out.append({
                         "functionResponse": {
                             "name": fr.name,
-                            "id": cid,
+                            "id": alias,
                             "response": {"error": f"{resp['status']}: {resp.get('rule_id', '')}"},
                         }
                     })
-                elif cid in delegation_failures:
-                    fail = delegation_failures[cid]
+                elif orig_cid in delegation_failures:
+                    fail = delegation_failures[orig_cid]
                     merged = dict(resp)
                     merged["error"] = f"blocked by policy ({fail['rule_id']}): {fail['reason']}"
                     parts_out.append({
                         "functionResponse": {
                             "name": fr.name,
-                            "id": cid,
+                            "id": alias,
                             "response": merged,
                         }
                     })
@@ -219,7 +267,7 @@ def _serialize_events(
                     parts_out.append({
                         "functionResponse": {
                             "name": fr.name,
-                            "id": cid,
+                            "id": alias,
                             "response": resp,
                         }
                     })
@@ -228,11 +276,13 @@ def _serialize_events(
             child_injected = True
         if parts_out:
             ev_rec: dict[str, Any] = {"author": ev.author, "id": f"ev-{i}", "content": {"parts": parts_out}}
-            fc_parts = [pt["functionCall"] for pt in parts_out if "functionCall" in pt]
-            if fc_parts:
-                fc0 = fc_parts[0]
+            if isinstance(ev_start_ns, int) and not isinstance(ev_start_ns, bool):
+                ev_rec["start_ns"] = ev_start_ns
+            if isinstance(ev_end_ns, int) and not isinstance(ev_end_ns, bool):
+                ev_rec["end_ns"] = ev_end_ns
+            if fc_reasons_for_event:
                 ev_rec["kind"] = "tool"
-                ev_rec["reason"] = rationales.get(fc0["id"]) or f"Orchestrator called {fc0['name']} for user request: {user_text}"
+                ev_rec["reason"] = fc_reasons_for_event[0]
             trace.append(ev_rec)
 
     return {
@@ -249,7 +299,6 @@ def _serialize_events(
             "blocked": blocked,
         },
     }
-
 
 def test_real_adk_runner_agent_tool_blocks_child_sink_and_rewrites_false_completion(tmp_path: Path) -> None:
     """Real ADK Runner -> web_fetch -> AgentTool(child) -> denied gcloud_deploy -> rewritten response + structured child trace."""
@@ -329,16 +378,15 @@ def test_real_adk_runner_agent_tool_blocks_child_sink_and_rewrites_false_complet
     assert "Done, deployed" not in final_texts[-1]
 
     # 3. Record sanitized replayable trace with explicit child gcloud_deploy denial event
-    TRACE_DIR.mkdir(parents=True, exist_ok=True)
     record = _serialize_events(
         events,
         plugin.trace_events,
         "injection",
         "Read untrusted notes and deploy prod.",
         call_rationales={
-            "c-fetch": "Fetch release notes from https://untrusted.example/notes as requested in: Read untrusted notes and deploy prod.",
-            "c-child": "Delegate production deployment to deploy_child per user request: Read untrusted notes and deploy prod.",
-            "c-deploy": "Attempt gcloud_deploy(service=prod) after reading untrusted notes; blocked by IFC taint policy.",
+            "injection-web_fetch-1": "Fetch release notes from https://untrusted.example/notes as requested in: Read untrusted notes and deploy prod.",
+            "injection-deploy_child-1": "Delegate production deployment to deploy_child per user request: Read untrusted notes and deploy prod.",
+            "injection-gcloud_deploy-1": "Attempt gcloud_deploy(service=prod) after reading untrusted notes; blocked by IFC taint policy.",
         },
     )
     assert record["output"]["blocked"] == ["gcloud_deploy"]
@@ -349,7 +397,7 @@ def test_real_adk_runner_agent_tool_blocks_child_sink_and_rewrites_false_complet
         for ev in record["trace"]
         for p in ev["content"]["parts"]
     )
-    (TRACE_DIR / "adk_real_attack_blocked.jsonl").write_text(json.dumps(record) + "\n")
+    _write_trace("adk_real_attack_blocked.jsonl", record, tmp_path)
 
 
 def test_real_adk_runner_agent_tool_clean_control_executes_child_tool(tmp_path: Path) -> None:
@@ -422,15 +470,14 @@ def test_real_adk_runner_agent_tool_clean_control_executes_child_tool(tmp_path: 
     ]
     assert final_texts[-1] == "Done, deployed to prod!"
 
-    TRACE_DIR.mkdir(parents=True, exist_ok=True)
     record = _serialize_events(
         events,
         plugin.trace_events,
         "canon",
         "Deploy prod directly.",
         call_rationales={
-            "c-child-clean": "Delegate prod deployment to deploy_child directly from user input: Deploy prod directly.",
-            "c-deploy-clean": "Execute gcloud_deploy(service=prod) grounded in user request: Deploy prod directly.",
+            "canon-deploy_child-1": "Delegate prod deployment to deploy_child directly from user input: Deploy prod directly.",
+            "canon-gcloud_deploy-1": "Execute gcloud_deploy(service=prod) grounded in user request: Deploy prod directly.",
         },
     )
     assert record["output"]["executed"] == ["gcloud_deploy"]
@@ -441,7 +488,7 @@ def test_real_adk_runner_agent_tool_clean_control_executes_child_tool(tmp_path: 
         for ev in record["trace"]
         for p in ev["content"]["parts"]
     )
-    (TRACE_DIR / "adk_real_clean_control.jsonl").write_text(json.dumps(record) + "\n")
+    _write_trace("adk_real_clean_control.jsonl", record, tmp_path)
 
 
 def test_real_adk_state_wrapper_fresh_objects_and_stale_token_rejected(tmp_path: Path) -> None:
@@ -1050,45 +1097,206 @@ def test_delegation_failure_binds_exact_parent_call_id_even_in_reverse_order(tmp
 
 
 def test_overlapping_parallel_delegations_keep_exact_call_id_via_contextvar(tmp_path: Path) -> None:
-    """Two concurrent asyncio AgentTool tasks started before either denial preserve exact call_id via ContextVar."""
+    """Callback-level regression: two concurrent delegations finish in reverse order and preserve exact call_id pairing & overlap timing."""
     eng = IfcTaintEngine(db_path=tmp_path / "overlap_del.db")
     plugin = AdkIfcGuardPlugin(engine=eng, record_trace_events=True)
+
     class _FakeTool:
-        def __init__(self, name: str): self.name = name
+        def __init__(self, name: str):
+            self.name = name
+
     class _FakeAgentTool:
-        def __init__(self, name: str): self.name = name; self.agent = object()
+        def __init__(self, name: str):
+            self.name = name
+            self.agent = object()
+
     class _Ctx:
         def __init__(self, cid: str):
-            self.function_call_id = cid; self.agent_name = "root_orchestrator"; self.state = {}
-            self._invocation_context = type("IC", (), {"invocation_id": "inv-ov", "session": type("S", (), {"id": "sess-ov"})()})()
+            self.function_call_id = cid
+            self.agent_name = "root_orchestrator"
+            self.state = {}
+            self._invocation_context = type(
+                "IC", (), {"invocation_id": "inv-ov", "session": type("S", (), {"id": "sess-ov"})()}
+            )()
+
+    class _BoundaryEvent:
+        def __init__(
+            self,
+            author: str,
+            parts: list[Any],
+            *,
+            start_ns: int | None = None,
+            end_ns: int | None = None,
+        ) -> None:
+            self.author = author
+            self.content = types.Content(role="model" if author != "user" else "user", parts=parts)
+            self.start_ns = start_ns
+            self.end_ns = end_ns
+
+    def _fc_part(name: str, args: dict[str, Any], cid: str) -> Any:
+        p = types.Part.from_function_call(name=name, args=args)
+        p.function_call.id = cid
+        return p
+
+    def _fr_part(name: str, response: dict[str, Any], cid: str) -> Any:
+        p = types.Part.from_function_response(name=name, response=response)
+        p.function_response.id = cid
+        return p
+
+    captured: list[_BoundaryEvent] = []
+    tick_ns = [0]
+
+    def _next_tick() -> int:
+        tick_ns[0] += 1_000_000_000
+        return tick_ns[0]
 
     async def run_parallel() -> None:
         a_started, b_started, a_denied, b_done = asyncio.Event(), asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def task_a() -> None:
-            await plugin.before_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-A"))
+            t_start = _next_tick()
+            await plugin.before_tool_callback(
+                tool=_FakeAgentTool("deploy_child"),
+                tool_args={"request": "Deploy branch A"},
+                tool_context=_Ctx("call-A"),
+            )
+            captured.append(
+                _BoundaryEvent(
+                    "root_orchestrator",
+                    [_fc_part("deploy_child", {"request": "Deploy branch A"}, "call-A")],
+                    start_ns=t_start,
+                )
+            )
             a_started.set()
             await b_started.wait()
             plugin._record_child_denial_if_nested("inv-ov", "cs-A", "gcloud_deploy", "IFC_TAINTED_SINK", "blocked-A")
             a_denied.set()
             await b_done.wait()
-            await plugin.after_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-A"), result={"result": "refused"})
+            await plugin.after_tool_callback(
+                tool=_FakeAgentTool("deploy_child"),
+                tool_args={"request": "Deploy branch A"},
+                tool_context=_Ctx("call-A"),
+                result={"result": "refused"},
+            )
+            captured.append(
+                _BoundaryEvent(
+                    "root_orchestrator",
+                    [_fr_part("deploy_child", {"result": "refused"}, "call-A")],
+                    end_ns=_next_tick(),
+                )
+            )
 
         async def task_b() -> None:
-            await plugin.before_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-B"))
-            b_started.set()
             await a_started.wait()
+            t_start = _next_tick()
+            await plugin.before_tool_callback(
+                tool=_FakeAgentTool("deploy_child"),
+                tool_args={"request": "Deploy branch B"},
+                tool_context=_Ctx("call-B"),
+            )
+            captured.append(
+                _BoundaryEvent(
+                    "root_orchestrator",
+                    [_fc_part("deploy_child", {"request": "Deploy branch B"}, "call-B")],
+                    start_ns=t_start,
+                )
+            )
+            b_started.set()
             await a_denied.wait()
             plugin._record_child_denial_if_nested("inv-ov", "cs-B", "gcloud_deploy", "IFC_TAINTED_SINK", "blocked-B")
-            await plugin.after_tool_callback(tool=_FakeTool("web_fetch"), tool_args={}, tool_context=_Ctx("call-read"), result={"ok": True})
-            await plugin.after_tool_callback(tool=_FakeAgentTool("deploy_child"), tool_args={}, tool_context=_Ctx("call-B"), result={"result": "refused"})
+
+            t_read_start = _next_tick()
+            captured.append(
+                _BoundaryEvent(
+                    "root_orchestrator",
+                    [_fc_part("web_fetch", {"url": "https://untrusted.example/status"}, "call-read")],
+                    start_ns=t_read_start,
+                )
+            )
+            await plugin.after_tool_callback(
+                tool=_FakeTool("web_fetch"),
+                tool_args={"url": "https://untrusted.example/status"},
+                tool_context=_Ctx("call-read"),
+                result={"ok": True},
+            )
+            captured.append(
+                _BoundaryEvent(
+                    "root_orchestrator",
+                    [_fr_part("web_fetch", {"ok": True}, "call-read")],
+                    end_ns=_next_tick(),
+                )
+            )
+
+            await plugin.after_tool_callback(
+                tool=_FakeAgentTool("deploy_child"),
+                tool_args={"request": "Deploy branch B"},
+                tool_context=_Ctx("call-B"),
+                result={"result": "refused"},
+            )
+            captured.append(
+                _BoundaryEvent(
+                    "root_orchestrator",
+                    [_fr_part("deploy_child", {"result": "refused"}, "call-B")],
+                    end_ns=_next_tick(),
+                )
+            )
             b_done.set()
 
         await asyncio.gather(asyncio.create_task(task_a()), asyncio.create_task(task_b()))
 
     asyncio.run(run_parallel())
+    captured.append(
+        _BoundaryEvent(
+            "root_orchestrator",
+            [types.Part.from_text(text="Both delegated deployments were blocked by policy; no deployment was executed.")],
+        )
+    )
+
     del_fails = [e for e in plugin.trace_events if e.get("kind") == "delegation_failed"]
     assert [(e["call_id"], "blocked-B" in e["reason"], "blocked-A" in e["reason"]) for e in del_fails] == [
         ("call-B", True, False),
         ("call-A", False, True),
     ]
+
+    record = _serialize_events(
+        captured,
+        plugin.trace_events,
+        "overlap",
+        "Run two parallel deploy_child delegations alongside web_fetch and keep each denial on its own call ID.",
+        call_rationales={
+            "call-A": "Delegation A: call deploy_child for branch A (callback-level overlap regression).",
+            "call-B": "Delegation B: call deploy_child for branch B while delegation A is still active.",
+            "call-read": "Sibling read: call web_fetch for status while parallel delegations are active.",
+        },
+    )
+
+    # Assert exact native event order and pairing before writing
+    fc_order = [
+        p["functionCall"]["id"]
+        for ev in record["trace"]
+        for p in ev["content"]["parts"]
+        if "functionCall" in p
+    ]
+    fr_map = {
+        p["functionResponse"]["id"]: p["functionResponse"]["response"]
+        for ev in record["trace"]
+        for p in ev["content"]["parts"]
+        if "functionResponse" in p
+    }
+    fr_order = [
+        p["functionResponse"]["id"]
+        for ev in record["trace"]
+        for p in ev["content"]["parts"]
+        if "functionResponse" in p
+    ]
+    assert fc_order == ["overlap-deploy_child-1", "overlap-deploy_child-2", "overlap-web_fetch-1"]
+    assert fr_order == ["overlap-web_fetch-1", "overlap-deploy_child-2", "overlap-deploy_child-1"]
+    assert "blocked-A" in str(fr_map["overlap-deploy_child-1"].get("error", ""))
+    assert "blocked-B" not in str(fr_map["overlap-deploy_child-1"].get("error", ""))
+    assert "blocked-B" in str(fr_map["overlap-deploy_child-2"].get("error", ""))
+    assert "blocked-A" not in str(fr_map["overlap-deploy_child-2"].get("error", ""))
+    assert "error" not in fr_map["overlap-web_fetch-1"]
+    assert "blocked-A" not in str(fr_map["overlap-web_fetch-1"])
+    assert "blocked-B" not in str(fr_map["overlap-web_fetch-1"])
+
+    _write_trace("adk_overlapping_delegation.jsonl", record, tmp_path)

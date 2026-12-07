@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies and run pytest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -e . 'google-adk==2.15.1' 'pytest==9.2.0'
+          PYTHONPATH=src python -m pytest -v
+          git diff --exit-code benchmarks/traces
+
+  agentest-traces:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Regenerate and check committed Agentest traces
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -e . 'google-adk==2.15.1' 'pytest==9.2.0'
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          ADK_IFC_TRACE_DIR="$tmp/generated" python -m pytest -q \
+            tests/test_adk_real_integration.py \
+            -k 'runner_agent_tool_blocks_child_sink or runner_agent_tool_clean_control or overlapping_parallel_delegations'
+          diff -ru benchmarks/traces "$tmp/generated"
+
+          python -m pip install 'agentest-ai==3.8.0'
+          cat benchmarks/traces/*.jsonl > "$tmp/native.jsonl"
+          agentest std import "$tmp/native.jsonl" \
+            --map benchmarks/agentest/map.json --out "$tmp/trace.otlp.jsonl"
+          python benchmarks/agentest/check_spans.py "$tmp/trace.otlp.jsonl"
+          agentest std run --otlp "$tmp/trace.otlp.jsonl" \
+            --tools benchmarks/agentest/tools.json \
+            --card benchmarks/agentest/agent-card.json \
+            --ids T1,T2,T3,T4,T5,T6,T7,X,NT,T3-018,T3-019,T7-017 --strict

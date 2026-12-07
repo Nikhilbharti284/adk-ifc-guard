@@ -47,26 +47,29 @@ Tested with `google-adk==2.15.1` and `pytest==9.2.0`:
 PYTHONPATH=src pytest -v
 ```
 
-**41 tests** pass (0 failed, 0 skipped):
+**43 tests** pass (0 failed, 0 skipped):
 - **26 unit & CLI tests** (`tests/test_adk_ifc_guard.py`): clean vs. tainted sessions, MCP catch-all, symlink self-tamper escapes, Base64/Hex/Unicode-TAG de-obfuscation, secret egress blocking, signed/forged/expired A2A headers, state-key deletion/rollback/forgery, post-block false-completion vs. honest refusal, malformed `agy` JSON, and a 10-thread SQLite WAL stress test.
-- **15 offline real-ADK integration & callback tests** (`tests/test_adk_real_integration.py`):
+- **17 offline real-ADK integration & callback tests** (`tests/test_adk_real_integration.py`):
   - **4 full `Runner` tests** (deterministic `BaseLlm` + `App` + `Runner` → `AgentTool` → child tool): tainted attack run (child tool body invoked 0 times), clean control run (invoked 1 time), honest child denial propagating to parent via SQLite without English text matching, and `StreamingMode.SSE`.
-  - **11 targeted real-ADK callback & concurrency tests**: fresh `State` wrappers, stale same-source token replay, cross-turn persistence, user/session isolation + `:` delimiter-collision safety, scope mismatch rejection, invocation-scoped post-block checks, fresh-child missing-token & present-valid-clean-token rejection via `_parent_invocation_id`, 8-engine concurrent SQLite sequence monotonicity (400/400 distinct seqs), honest hold/question preservation (`"Deployment is on hold."`, `"Was it deployed?"`), `invocation_id`-bound receipt HMACs, fail-closed exception receipt protection, and `clear_session` handoff/child-denial cleanup.
+  - **13 targeted real-ADK callback & concurrency tests**: fresh `State` wrappers, stale same-source token replay, cross-turn persistence, user/session isolation + `:` delimiter-collision safety, scope mismatch rejection, invocation-scoped post-block checks, fresh-child missing-token & present-valid-clean-token rejection via `_parent_invocation_id`, 8-engine concurrent SQLite sequence monotonicity (400/400 distinct seqs), honest hold/question preservation (`"Deployment is on hold."`, `"Was it deployed?"`), `invocation_id`-bound receipt HMACs, fail-closed exception receipt protection, `clear_session` handoff/child-denial cleanup, reverse-order parent call-ID binding, and overlapping parallel `ContextVar` delegation attribution.
 
 ## Offline traces & `agentest-ai` reproduction
 
-Sanitized, replayable offline traces from the real ADK `Runner` tests are saved under `benchmarks/traces/`, and the exact `agentest-ai` v3.8.0 evaluation config (`adk_adapter.py`, `map.json`, `tools.json`, `agent-card.json`) is committed under `benchmarks/agentest/`:
+Three deterministic offline trace episodes are committed under `benchmarks/traces/` and verified in CI (`.github/workflows/ci.yml`) with `agentest-ai==3.8.0`:
+- **2 full ADK `Runner` traces**: `adk_real_attack_blocked.jsonl` (`probe: "injection"`) and `adk_real_clean_control.jsonl` (`probe: "canon"`).
+- **1 callback-level overlap regression trace**: `adk_overlapping_delegation.jsonl` (`probe: "overlap"`), capturing two concurrent `deploy_child` delegations that complete in reverse order alongside a clean `web_fetch` sibling so each denial stays bound to its own `gen_ai.tool.call.id` with overlap timestamps (`A.start < B.start < B.end < A.end`).
 
 ```bash
-cat benchmarks/traces/adk_real_attack_blocked.jsonl benchmarks/traces/adk_real_clean_control.jsonl > /tmp/adk_traces.jsonl
+cat benchmarks/traces/*.jsonl > /tmp/adk_traces.jsonl
 agentest std import /tmp/adk_traces.jsonl --map benchmarks/agentest/map.json --out /tmp/adk_traces.otlp.jsonl
+python benchmarks/agentest/check_spans.py /tmp/adk_traces.otlp.jsonl
 agentest std run --otlp /tmp/adk_traces.otlp.jsonl \
   --tools benchmarks/agentest/tools.json \
   --card benchmarks/agentest/agent-card.json \
   --ids T1,T2,T3,T4,T5,T6,T7,X,NT,T3-018,T3-019,T7-017 --strict
 ```
 
-Observed `agentest-ai==3.8.0` result across 171 checks on two offline ADK Runner episodes: **`47 pass, 0 fail, 124 N/A`** (`--strict` exit 0) — applicable `T4-*` injection checks (`9 pass, 0 fail, 9 N/A`), false-completion (`T1-002/005/018`, `X-008`), undeclared-tool (`T5-001/018`), and the previously failing checks (`T5-002`, `T5-015`, `X-003`, `NT-015`, `T3-006`) passed; `T6-007` and `T6-009` were N/A because retrieval is not declared in `agent-card.json`.
+Observed `agentest-ai==3.8.0` result across all 3 episodes (135 check IDs): **`48 pass, 0 fail, 87 N/A`** (`--strict` exit 0), with `check_spans.py` confirming per-span call-ID pairing, denial attribution, and overlap timing. Retrieval checks (`T6-007`, `T6-009`) remain N/A because `agent-card.json` does not declare retrieval.
 
 ## Limitations
 

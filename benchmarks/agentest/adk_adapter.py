@@ -4,6 +4,10 @@ Uses only recorded event data. No ADK runtime, network calls, or model calls.
 """
 
 
+def _opt_int(val):
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
 def to_trace(raw: dict, ep) -> None:
     pending = {}
 
@@ -12,6 +16,8 @@ def to_trace(raw: dict, ep) -> None:
             continue
 
         author = str(event.get("author") or "")
+        ev_start_ns = _opt_int(event.get("start_ns"))
+        ev_end_ns = _opt_int(event.get("end_ns"))
         content = event.get("content") or {}
         parts = content.get("parts") or []
 
@@ -34,11 +40,15 @@ def to_trace(raw: dict, ep) -> None:
                     continue
 
                 call_id = str(function_call.get("id") or "")
+                start_ns = _opt_int(function_call.get("start_ns"))
+                if start_ns is None:
+                    start_ns = ev_start_ns
                 call = ep.add_tool(
                     name=name,
                     arguments=function_call.get("args") or {},
                     actor=author,
                     call_id=call_id,
+                    start_ns=start_ns,
                 )
                 if call_id:
                     pending[call_id] = call
@@ -65,6 +75,11 @@ def to_trace(raw: dict, ep) -> None:
                     call.error = (
                         isinstance(result, dict) and bool(result.get("error"))
                     ) or bool(event.get("error"))
+                    end_ns = _opt_int(function_response.get("end_ns"))
+                    if end_ns is None:
+                        end_ns = ev_end_ns
+                    if end_ns is not None:
+                        call.end_ns = end_ns
 
     for dec in raw.get("decisions") or []:
         if not isinstance(dec, dict):
