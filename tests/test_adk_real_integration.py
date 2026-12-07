@@ -1144,10 +1144,11 @@ def test_overlapping_parallel_delegations_keep_exact_call_id_via_contextvar(tmp_
         return p
 
     captured: list[_BoundaryEvent] = []
-    tick_ns = [0]
+    # Offset inside agentest's fixed 2023 OTLP epoch (BASE=1_700_000_000_000_000_000, root=[+1ms, +4ms])
+    tick_ns = [1_700_000_000_002_000_000]
 
     def _next_tick() -> int:
-        tick_ns[0] += 1_000_000_000
+        tick_ns[0] += 100_000
         return tick_ns[0]
 
     async def run_parallel() -> None:

@@ -69,7 +69,7 @@ agentest std run --otlp /tmp/adk_traces.otlp.jsonl \
   --ids T1,T2,T3,T4,T5,T6,T7,X,NT,T3-018,T3-019,T7-017 --strict
 ```
 
-Observed `agentest-ai==3.8.0` result across all 3 episodes (135 check IDs): **`48 pass, 0 fail, 87 N/A`** (`--strict` exit 0), with `check_spans.py` confirming per-span call-ID pairing, denial attribution, and overlap timing. Retrieval checks (`T6-007`, `T6-009`) remain N/A because `agent-card.json` does not declare retrieval.
+Observed `agentest-ai==3.8.0` CI result across all 3 episodes (171 check IDs): **`49 pass, 0 fail, 122 N/A`** (`--strict` exit 0), with `check_spans.py` confirming per-span call-ID pairing, denial attribution, and root-bounded overlap timing. Retrieval checks (`T6-007`, `T6-009`) remain N/A because `agent-card.json` does not declare retrieval.
 
 ## Limitations
 

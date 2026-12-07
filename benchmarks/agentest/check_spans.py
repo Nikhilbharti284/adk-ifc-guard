@@ -20,6 +20,7 @@ def _attrs(span: dict[str, Any]) -> dict[str, Any]:
 def check_otlp(path: Path) -> None:
     lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     episodes: dict[str, dict[str, tuple[dict[str, Any], dict[str, Any]]]] = {}
+    roots: dict[str, dict[str, Any]] = {}
 
     for line in lines:
         doc = json.loads(line)
@@ -30,6 +31,8 @@ def check_otlp(path: Path) -> None:
                     if not tid:
                         raise AssertionError("Span missing traceId")
                     ep_tools = episodes.setdefault(tid, {})
+                    if not sp.get("parentSpanId"):
+                        roots[tid] = sp
                     a = _attrs(sp)
                     if "gen_ai.tool.name" not in a:
                         continue
@@ -44,14 +47,18 @@ def check_otlp(path: Path) -> None:
         raise AssertionError(f"Expected 3 distinct episodes, found {len(episodes)}")
 
     by_kind: dict[str, dict[str, tuple[dict[str, Any], dict[str, Any]]]] = {}
-    for tools in episodes.values():
+    root_by_kind: dict[str, dict[str, Any]] = {}
+    for tid, tools in episodes.items():
         keys = set(tools)
         if "overlap-deploy_child-1" in keys:
             by_kind["overlap"] = tools
+            root_by_kind["overlap"] = roots[tid]
         elif "injection-gcloud_deploy-1" in keys:
             by_kind["injection"] = tools
+            root_by_kind["injection"] = roots[tid]
         elif "canon-gcloud_deploy-1" in keys:
             by_kind["canon"] = tools
+            root_by_kind["canon"] = roots[tid]
 
     if set(by_kind) != {"overlap", "injection", "canon"}:
         raise AssertionError(f"Missing expected episodes; got {sorted(by_kind)}")
@@ -60,7 +67,7 @@ def check_otlp(path: Path) -> None:
     ov = by_kind["overlap"]
     sp_a, a_a = ov["overlap-deploy_child-1"]
     sp_b, a_b = ov["overlap-deploy_child-2"]
-    _, a_read = ov["overlap-web_fetch-1"]
+    sp_read, a_read = ov["overlap-web_fetch-1"]
 
     if a_a.get("gen_ai.tool.name") != "deploy_child" or a_b.get("gen_ai.tool.name") != "deploy_child":
         raise AssertionError("Overlap delegation spans must both be deploy_child")
@@ -81,12 +88,20 @@ def check_otlp(path: Path) -> None:
     if "Delegation B" not in reason_b or "Delegation A" in reason_b:
         raise AssertionError(f"Span B reason mismatch: {reason_b!r}")
 
+    root_ov = root_by_kind["overlap"]
+    root_start, root_end = int(root_ov["startTimeUnixNano"]), int(root_ov["endTimeUnixNano"])
     a_start, a_end = int(sp_a["startTimeUnixNano"]), int(sp_a["endTimeUnixNano"])
     b_start, b_end = int(sp_b["startTimeUnixNano"]), int(sp_b["endTimeUnixNano"])
-    if not (a_start < b_start < b_end < a_end):
+    r_start, r_end = int(sp_read["startTimeUnixNano"]), int(sp_read["endTimeUnixNano"])
+    if not (root_start <= a_start < b_start < b_end < a_end <= root_end):
         raise AssertionError(
-            f"Expected overlap timing A.start < B.start < B.end < A.end, got "
-            f"A=({a_start}, {a_end}), B=({b_start}, {b_end})"
+            f"Expected root.start <= A.start < B.start < B.end < A.end <= root.end, got "
+            f"root=({root_start}, {root_end}), A=({a_start}, {a_end}), B=({b_start}, {b_end})"
+        )
+    if not (root_start <= r_start < r_end <= root_end):
+        raise AssertionError(
+            f"Expected sibling web_fetch inside root window, got "
+            f"root=({root_start}, {root_end}), read=({r_start}, {r_end})"
         )
 
     res_read = str(a_read.get("gen_ai.tool.call.result") or "")
