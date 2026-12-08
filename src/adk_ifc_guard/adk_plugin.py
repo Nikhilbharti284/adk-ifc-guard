@@ -1179,14 +1179,18 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                         if cur_sources:
                             self.engine.record_delegation_sources(active_del.key, cur_sources)
                 except Exception as exc:
-                    active_del = None
+                    # Record in-process stop AND durable run-scoped abort FIRST before any fallible recovery lookup!
+                    self._abort_strict_run(invocation_id, parent_inv_id, scope=scope)
                     try:
-                        active_del = self._current_delegation_record(invocation_id, parent_inv_id, scope=scope, session_id=session_id)
+                        active_del = self._current_delegation_record(
+                            invocation_id, parent_inv_id, scope=scope, session_id=session_id
+                        )
+                        if active_del is not None:
+                            self._abort_strict_run(
+                                invocation_id, parent_inv_id, active_del.key, scope=scope
+                            )
                     except Exception:
                         pass
-                    self._abort_strict_run(
-                        invocation_id, parent_inv_id, active_del.key if active_del is not None else None
-                    )
                     return {
                         "status": "blocked_by_ifc",
                         "rule_id": "IFC_POST_TOOL_COMMIT_FAIL",

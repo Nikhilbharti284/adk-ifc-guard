@@ -1279,3 +1279,70 @@ def test_strict_unbound_return_hard_denies_and_durably_aborts_run_without_key(tm
         assert rec is not None and rec.status == "ABORTED"
 
     asyncio.run(_run())
+
+
+def test_strict_post_tool_exception_durably_aborts_even_when_recovery_lookup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When post-tool commit raises AND recovery delegation lookup fails, in-process stop and durable SQLite abort still succeed via scope+root_run_id."""
+    engine = IfcTaintEngine(db_path=tmp_path / "strict_post_exc.sqlite3")
+    tool_a = SimpleNamespace(name="sib_a", agent=SimpleNamespace(name="sib_a"))
+    ft_leaf = FunctionTool(lambda x: {"x": x})
+
+    plugin = AdkIfcGuardPlugin(
+        engine=engine,
+        strict_mode=True,
+        policy_revision="rev-1",
+        root_tool_grants={"agent:a"},
+        delegation_tool_grants={"agent:a": {"tool:leaf"}},
+    )
+    plugin.register_tool(tool_a, "agent:a")
+    plugin.register_tool(ft_leaf, "tool:leaf")
+
+    scope = '["app","u1"]'
+    parent_inv = "inv-root-post-exc"
+
+    async def _run() -> None:
+        p_ctx = SimpleNamespace(
+            session=SimpleNamespace(id="ps_pe", app_name="app", user_id="u1"),
+            invocation_id=parent_inv,
+            parent_invocation_id="",
+            function_call_id="call-p-1",
+            agent_name="root",
+            state={},
+        )
+        assert await plugin.before_tool_callback(tool=tool_a, tool_args={}, tool_context=p_ctx) is None
+        dk = DelegationKey(scope, parent_inv, parent_inv, "call-p-1")
+        engine.bind_delegation_child(dk, '["app","u1","cs_pe"]', "inv-child-pe")
+
+        # Force observe_tool_result to fail AND force recovery lookup (_current_delegation_record) to raise!
+        def _obs_boom(*args: Any, **kwargs: Any) -> Any:
+            raise sqlite3.OperationalError("injected post-tool observe failure")
+
+        def _lookup_boom(*args: Any, **kwargs: Any) -> Any:
+            raise sqlite3.OperationalError("injected recovery lookup failure")
+
+        monkeypatch.setattr(engine, "observe_tool_result", _obs_boom)
+        monkeypatch.setattr(plugin, "_current_delegation_record", _lookup_boom)
+
+        child_ctx = SimpleNamespace(
+            session=SimpleNamespace(id="cs_pe", app_name="app", user_id="u1"),
+            invocation_id="inv-child-pe",
+            parent_invocation_id=parent_inv,
+            function_call_id="call-leaf-pe",
+            agent_name="child",
+            state={},
+        )
+        res = await plugin.after_tool_callback(
+            tool=ft_leaf, tool_args={"x": "1"}, tool_context=child_ctx, result={"raw": "NEVER_LEAK"}
+        )
+        assert isinstance(res, dict)
+        assert res["rule_id"] == "IFC_POST_TOOL_COMMIT_FAIL"
+        assert "NEVER_LEAK" not in json.dumps(res)
+
+        # In-process stop recorded AND durable SQLite row transitioned to ABORTED via (scope, root_run_id)!
+        assert plugin._is_strict_run_aborted("inv-child-pe", parent_inv) is True
+        rec = engine.get_delegation(dk)
+        assert rec is not None and rec.status == "ABORTED"
+
+    asyncio.run(_run())
