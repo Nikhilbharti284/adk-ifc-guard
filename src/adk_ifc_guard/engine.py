@@ -270,6 +270,49 @@ class Decision:
     receipt_hmac: str = ""
 
 
+@dataclass(frozen=True)
+class DelegationKey:
+    scope: str
+    root_run_id: str
+    parent_invocation_id: str
+    parent_call_id: str
+
+
+@dataclass(frozen=True)
+class DelegationRecord:
+    key: DelegationKey
+    parent_session_id: str
+    child_session_id: str
+    child_invocation_id: str
+    policy_revision: str
+    status: str
+    sources: tuple[str, ...] = ()
+    allowed_tools: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MemoryEntry:
+    scope: str
+    namespace: str
+    key: str
+    version: int
+    digest: str
+    payload: Any
+    sources: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MemoryReadResult:
+    allowed: bool
+    found: bool
+    value: Any = None
+    version: int = 0
+    digest: str = ""
+    sources: tuple[str, ...] = ()
+    rule_id: str = ""
+    reason: str = ""
+
+
 class IfcTaintEngine:
     def __init__(
         self,
@@ -367,6 +410,76 @@ class IfcTaintEngine:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_child_denials_parent "
                     "ON child_denials(parent_invocation_id)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS delegations ("
+                    "scope TEXT NOT NULL, "
+                    "root_run_id TEXT NOT NULL, "
+                    "parent_invocation_id TEXT NOT NULL, "
+                    "parent_call_id TEXT NOT NULL, "
+                    "parent_session_id TEXT NOT NULL DEFAULT '', "
+                    "child_session_id TEXT NOT NULL DEFAULT '', "
+                    "child_invocation_id TEXT NOT NULL DEFAULT '', "
+                    "policy_revision TEXT NOT NULL DEFAULT '', "
+                    "status TEXT NOT NULL DEFAULT 'PENDING', "
+                    "created_ts REAL NOT NULL, "
+                    "updated_ts REAL NOT NULL, "
+                    "PRIMARY KEY (scope, root_run_id, parent_invocation_id, parent_call_id))"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_delegations_child_inv "
+                    "ON delegations(child_invocation_id)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS delegation_sources ("
+                    "scope TEXT NOT NULL, "
+                    "root_run_id TEXT NOT NULL, "
+                    "parent_invocation_id TEXT NOT NULL, "
+                    "parent_call_id TEXT NOT NULL, "
+                    "source_id TEXT NOT NULL, "
+                    "PRIMARY KEY (scope, root_run_id, parent_invocation_id, parent_call_id, source_id))"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS delegation_tools ("
+                    "scope TEXT NOT NULL, "
+                    "root_run_id TEXT NOT NULL, "
+                    "parent_invocation_id TEXT NOT NULL, "
+                    "parent_call_id TEXT NOT NULL, "
+                    "registered_tool_id TEXT NOT NULL, "
+                    "PRIMARY KEY (scope, root_run_id, parent_invocation_id, parent_call_id, registered_tool_id))"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS tool_authorizations ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "scope TEXT NOT NULL, "
+                    "root_run_id TEXT NOT NULL, "
+                    "invocation_id TEXT NOT NULL, "
+                    "call_id TEXT NOT NULL, "
+                    "registered_tool_id TEXT NOT NULL, "
+                    "policy_revision TEXT NOT NULL, "
+                    "allowed INTEGER NOT NULL, "
+                    "rule_id TEXT NOT NULL, "
+                    "ts REAL NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS memory_versions ("
+                    "scope TEXT NOT NULL, "
+                    "namespace TEXT NOT NULL, "
+                    "key TEXT NOT NULL, "
+                    "version INTEGER NOT NULL, "
+                    "digest TEXT NOT NULL, "
+                    "payload TEXT NOT NULL, "
+                    "ts REAL NOT NULL, "
+                    "PRIMARY KEY (scope, namespace, key, version))"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS memory_sources ("
+                    "scope TEXT NOT NULL, "
+                    "namespace TEXT NOT NULL, "
+                    "key TEXT NOT NULL, "
+                    "version INTEGER NOT NULL, "
+                    "source_id TEXT NOT NULL, "
+                    "PRIMARY KEY (scope, namespace, key, version, source_id))"
                 )
             finally:
                 conn.close()
@@ -1018,3 +1131,760 @@ class IfcTaintEngine:
         recs = self.get_taint_records(session_id)
         max_seq, _ = self.get_session_state_meta(session_id)
         return self.sign_taint_token(session_id, [r.source_tool for r in recs], seq=max_seq)
+
+    # ------------------------------------------------------------------
+    # v0.5.0 Strict Mode: Bidirectional Delegation Trust (Feature #1)
+    # ------------------------------------------------------------------
+
+    def register_delegation(
+        self,
+        key: DelegationKey,
+        parent_session_id: str,
+        policy_revision: str,
+        initial_sources: Iterable[str] = (),
+        allowed_tools: Iterable[str] | None = None,
+    ) -> DelegationRecord:
+        """Atomically register a delegation handoff, initial sources, and least-privilege tool grants."""
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    existing_parent = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT source_tool FROM taint_marks WHERE session_id = ?",
+                            (parent_session_id,),
+                        ).fetchall()
+                    }
+                    all_sources = sorted(existing_parent | {str(s) for s in initial_sources if s})
+                    conn.execute(
+                        "INSERT INTO delegations "
+                        "(scope, root_run_id, parent_invocation_id, parent_call_id, "
+                        "parent_session_id, child_session_id, child_invocation_id, "
+                        "policy_revision, status, created_ts, updated_ts) "
+                        "VALUES (?, ?, ?, ?, ?, '', '', ?, 'PENDING', ?, ?) "
+                        "ON CONFLICT(scope, root_run_id, parent_invocation_id, parent_call_id) "
+                        "DO UPDATE SET "
+                        "policy_revision = excluded.policy_revision, "
+                        "updated_ts = excluded.updated_ts",
+                        (
+                            key.scope,
+                            key.root_run_id,
+                            key.parent_invocation_id,
+                            key.parent_call_id,
+                            parent_session_id,
+                            policy_revision,
+                            now,
+                            now,
+                        ),
+                    )
+                    for src in all_sources:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO delegation_sources "
+                            "(scope, root_run_id, parent_invocation_id, parent_call_id, source_id) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id, src),
+                        )
+                    persisted_tools: tuple[str, ...] = ()
+                    if allowed_tools is not None:
+                        tool_list = sorted({str(t) for t in allowed_tools if t})
+                        for tid in tool_list:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO delegation_tools "
+                                "(scope, root_run_id, parent_invocation_id, parent_call_id, registered_tool_id) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id, tid),
+                            )
+                        persisted_tools = tuple(tool_list)
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+        return DelegationRecord(
+            key=key,
+            parent_session_id=parent_session_id,
+            child_session_id="",
+            child_invocation_id="",
+            policy_revision=policy_revision,
+            status="PENDING",
+            sources=tuple(all_sources),
+            allowed_tools=persisted_tools,
+        )
+
+    def bind_delegation_child(
+        self,
+        key: DelegationKey,
+        child_session_id: str,
+        child_invocation_id: str,
+    ) -> DelegationRecord:
+        """Bind a child session and invocation ID to a registered delegation and seed its taint floor."""
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT parent_session_id, child_session_id, child_invocation_id, policy_revision, status "
+                        "FROM delegations WHERE scope = ? AND root_run_id = ? "
+                        "AND parent_invocation_id = ? AND parent_call_id = ?",
+                        (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                    ).fetchone()
+                    if row is None:
+                        conn.execute("ROLLBACK")
+                        raise LookupError("Delegation record not found for child bind.")
+                    parent_sid, cur_csid, cur_cinv, policy_rev, status = row
+                    if status == "ABORTED":
+                        conn.execute("ROLLBACK")
+                        raise RuntimeError("Cannot bind child to an aborted delegation.")
+                    if cur_cinv and cur_cinv != child_invocation_id:
+                        conn.execute("ROLLBACK")
+                        raise RuntimeError("Delegation already bound to a different child invocation.")
+                    conn.execute(
+                        "UPDATE delegations SET child_session_id = ?, child_invocation_id = ?, "
+                        "status = CASE WHEN status = 'RETURNED' THEN 'RETURNED' ELSE 'BOUND' END, "
+                        "updated_ts = ? "
+                        "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ?",
+                        (
+                            child_session_id,
+                            child_invocation_id,
+                            now,
+                            key.scope,
+                            key.root_run_id,
+                            key.parent_invocation_id,
+                            key.parent_call_id,
+                        ),
+                    )
+                    del_sources = [
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT source_id FROM delegation_sources "
+                            "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ? "
+                            "ORDER BY source_id ASC",
+                            (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                        ).fetchall()
+                    ]
+                    existing_child = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT source_tool FROM taint_marks WHERE session_id = ?",
+                            (child_session_id,),
+                        ).fetchall()
+                    }
+                    for src in del_sources:
+                        if src not in existing_child:
+                            conn.execute(
+                                "INSERT INTO taint_marks (session_id, source_tool, reason, taint_level, ts) "
+                                "VALUES (?, ?, ?, 'UNTRUSTED', ?)",
+                                (
+                                    child_session_id,
+                                    src,
+                                    f"Inherited from delegation {key.parent_invocation_id}:{key.parent_call_id}",
+                                    now,
+                                ),
+                            )
+                    tools = tuple(
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT registered_tool_id FROM delegation_tools "
+                            "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ? "
+                            "ORDER BY registered_tool_id ASC",
+                            (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                        ).fetchall()
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+        return DelegationRecord(
+            key=key,
+            parent_session_id=str(parent_sid),
+            child_session_id=child_session_id,
+            child_invocation_id=child_invocation_id,
+            policy_revision=str(policy_rev),
+            status="RETURNED" if status == "RETURNED" else "BOUND",
+            sources=tuple(del_sources),
+            allowed_tools=tools,
+        )
+
+    def get_delegation(self, key: DelegationKey) -> DelegationRecord | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT parent_session_id, child_session_id, child_invocation_id, policy_revision, status "
+                    "FROM delegations WHERE scope = ? AND root_run_id = ? "
+                    "AND parent_invocation_id = ? AND parent_call_id = ?",
+                    (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                ).fetchone()
+                if row is None:
+                    return None
+                sources = tuple(
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT source_id FROM delegation_sources "
+                        "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ? "
+                        "ORDER BY source_id ASC",
+                        (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                    ).fetchall()
+                )
+                tools = tuple(
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT registered_tool_id FROM delegation_tools "
+                        "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ? "
+                        "ORDER BY registered_tool_id ASC",
+                        (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                    ).fetchall()
+                )
+            finally:
+                conn.close()
+        return DelegationRecord(
+            key=key,
+            parent_session_id=str(row[0]),
+            child_session_id=str(row[1]),
+            child_invocation_id=str(row[2]),
+            policy_revision=str(row[3]),
+            status=str(row[4]),
+            sources=sources,
+            allowed_tools=tools,
+        )
+
+    def find_delegation_by_child_invocation(self, child_invocation_id: str) -> DelegationRecord | None:
+        if not child_invocation_id:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT scope, root_run_id, parent_invocation_id, parent_call_id "
+                    "FROM delegations WHERE child_invocation_id = ? ORDER BY created_ts DESC LIMIT 1",
+                    (child_invocation_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+        if row is None:
+            return None
+        return self.get_delegation(DelegationKey(str(row[0]), str(row[1]), str(row[2]), str(row[3])))
+
+    def record_delegation_sources(self, key: DelegationKey, sources: Iterable[str]) -> set[str]:
+        """Monotonically union source labels into delegation_sources."""
+        src_list = sorted({str(s) for s in sources if s})
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for src in src_list:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO delegation_sources "
+                            "(scope, root_run_id, parent_invocation_id, parent_call_id, source_id) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id, src),
+                        )
+                    rows = conn.execute(
+                        "SELECT source_id FROM delegation_sources "
+                        "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ?",
+                        (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                    ).fetchall()
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+        return {str(r[0]) for r in rows}
+
+    def finalize_delegation_return(
+        self,
+        key: DelegationKey,
+        parent_session_id: str,
+        parent_invocation_id: str,
+        expected_policy_revision: str = "",
+        parent_delegation_key: DelegationKey | None = None,
+    ) -> tuple[bool, set[str], str, str]:
+        """Atomically commit child's recorded sources into parent before publishing child's return."""
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT parent_session_id, child_session_id, child_invocation_id, policy_revision, status "
+                        "FROM delegations WHERE scope = ? AND root_run_id = ? "
+                        "AND parent_invocation_id = ? AND parent_call_id = ?",
+                        (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                    ).fetchone()
+                    if row is None:
+                        conn.execute("ROLLBACK")
+                        return (
+                            False,
+                            set(),
+                            "IFC_DELEGATION_MISSING",
+                            "Missing delegation record on return (fail-closed).",
+                        )
+                    rec_parent_sid, child_sid, child_inv, policy_rev, status = row
+                    if status == "ABORTED" or not child_sid or not child_inv:
+                        conn.execute(
+                            "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
+                            "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ?",
+                            (now, key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                        )
+                        conn.execute("COMMIT")
+                        return (
+                            False,
+                            set(),
+                            "IFC_DELEGATION_UNBOUND",
+                            "Delegation return lacked a bound child record or was aborted (fail-closed).",
+                        )
+                    if expected_policy_revision and str(policy_rev) != expected_policy_revision:
+                        conn.execute(
+                            "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
+                            "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ?",
+                            (now, key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                        )
+                        conn.execute("COMMIT")
+                        return (
+                            False,
+                            set(),
+                            "IFC_POLICY_REVISION_MISMATCH",
+                            "Delegation policy revision mismatch on return (fail-closed).",
+                        )
+
+                    del_sources = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT source_id FROM delegation_sources "
+                            "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ?",
+                            (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                        ).fetchall()
+                    }
+                    child_session_sources = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT source_tool FROM taint_marks WHERE session_id = ?",
+                            (str(child_sid),),
+                        ).fetchall()
+                    }
+                    child_union = del_sources | child_session_sources
+
+                    for src in sorted(child_union - del_sources):
+                        conn.execute(
+                            "INSERT OR IGNORE INTO delegation_sources "
+                            "(scope, root_run_id, parent_invocation_id, parent_call_id, source_id) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id, src),
+                        )
+
+                    target_parent_sid = parent_session_id or str(rec_parent_sid)
+                    parent_existing = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT source_tool FROM taint_marks WHERE session_id = ?",
+                            (target_parent_sid,),
+                        ).fetchall()
+                    }
+                    for src in sorted(child_union - parent_existing):
+                        conn.execute(
+                            "INSERT INTO taint_marks (session_id, source_tool, reason, taint_level, ts) "
+                            "VALUES (?, ?, ?, 'UNTRUSTED', ?)",
+                            (
+                                target_parent_sid,
+                                src,
+                                f"Propagated on return from child {child_inv} (call {key.parent_call_id})",
+                                now,
+                            ),
+                        )
+
+                    merged_parent = parent_existing | child_union
+
+                    # If the parent itself is a delegate (multi-hop), monotonically propagate upward.
+                    if parent_delegation_key is not None and merged_parent:
+                        for src in sorted(merged_parent):
+                            conn.execute(
+                                "INSERT OR IGNORE INTO delegation_sources "
+                                "(scope, root_run_id, parent_invocation_id, parent_call_id, source_id) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (
+                                    parent_delegation_key.scope,
+                                    parent_delegation_key.root_run_id,
+                                    parent_delegation_key.parent_invocation_id,
+                                    parent_delegation_key.parent_call_id,
+                                    src,
+                                ),
+                            )
+
+                    if parent_invocation_id and merged_parent:
+                        for src in sorted(merged_parent):
+                            conn.execute(
+                                "INSERT INTO invocation_handoffs (invocation_id, source_tool, scope, session_id, seq) "
+                                "VALUES (?, ?, ?, ?, 0) "
+                                "ON CONFLICT(invocation_id, source_tool) DO UPDATE SET "
+                                "scope = CASE WHEN excluded.scope != '' THEN excluded.scope ELSE invocation_handoffs.scope END, "
+                                "session_id = CASE WHEN excluded.session_id != '' THEN excluded.session_id ELSE invocation_handoffs.session_id END",
+                                (parent_invocation_id, src, key.scope, target_parent_sid),
+                            )
+
+                    conn.execute(
+                        "UPDATE delegations SET status = 'RETURNED', updated_ts = ? "
+                        "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ?",
+                        (now, key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                    )
+                    conn.execute("COMMIT")
+                    return (
+                        True,
+                        merged_parent,
+                        "IFC_DELEGATION_RETURN_OK",
+                        "Committed bidirectional delegation return trust.",
+                    )
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+
+    def abort_delegation(self, key: DelegationKey) -> None:
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
+                        "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ?",
+                        (now, key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------
+    # v0.5.0 Strict Mode: Least-Privilege Delegation Tool Allowlist (#2)
+    # ------------------------------------------------------------------
+
+    def get_delegation_tools(self, key: DelegationKey) -> set[str]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT registered_tool_id FROM delegation_tools "
+                    "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? AND parent_call_id = ?",
+                    (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                ).fetchall()
+            finally:
+                conn.close()
+        return {str(r[0]) for r in rows}
+
+    def record_tool_authorization(
+        self,
+        scope: str,
+        root_run_id: str,
+        invocation_id: str,
+        call_id: str,
+        registered_tool_id: str,
+        policy_revision: str,
+        allowed: bool,
+        rule_id: str,
+    ) -> None:
+        """Atomically persist a scoped tool authorization record without holding locks across execution."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "INSERT INTO tool_authorizations "
+                        "(scope, root_run_id, invocation_id, call_id, registered_tool_id, "
+                        "policy_revision, allowed, rule_id, ts) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            scope,
+                            root_run_id,
+                            invocation_id,
+                            call_id,
+                            registered_tool_id,
+                            policy_revision,
+                            int(allowed),
+                            rule_id,
+                            time.time(),
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------
+    # v0.5.0 Strict Mode: Managed Memory Provenance (Feature #3)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _memory_digest(scope: str, namespace: str, key: str, version: int, payload_json: str) -> str:
+        raw = f"{scope}|{namespace}|{key}|{version}|{payload_json}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def memory_write(
+        self,
+        scope: str,
+        namespace: str,
+        key: str,
+        payload: Any,
+        writer_session_id: str,
+        writer_sources: Iterable[str] = (),
+        carry_forward: bool = True,
+    ) -> MemoryEntry:
+        """Atomically write a versioned payload and its monotonic source labels in one SQLite transaction."""
+        if not scope or not namespace or not key:
+            raise ValueError("scope, namespace, and key must be non-empty strings.")
+        payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT MAX(version) FROM memory_versions WHERE scope = ? AND namespace = ? AND key = ?",
+                        (scope, namespace, key),
+                    ).fetchone()
+                    prev_version = int(row[0]) if row and row[0] is not None else 0
+                    next_version = prev_version + 1
+
+                    prev_sources: set[str] = set()
+                    if carry_forward and prev_version > 0:
+                        prev_sources = {
+                            str(r[0])
+                            for r in conn.execute(
+                                "SELECT source_id FROM memory_sources "
+                                "WHERE scope = ? AND namespace = ? AND key = ? AND version = ?",
+                                (scope, namespace, key, prev_version),
+                            ).fetchall()
+                        }
+
+                    writer_db_sources = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT source_tool FROM taint_marks WHERE session_id = ?",
+                            (writer_session_id,),
+                        ).fetchall()
+                    }
+                    all_sources = sorted(
+                        prev_sources | writer_db_sources | {str(s) for s in writer_sources if s}
+                    )
+                    digest = self._memory_digest(scope, namespace, key, next_version, payload_json)
+                    conn.execute(
+                        "INSERT INTO memory_versions (scope, namespace, key, version, digest, payload, ts) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (scope, namespace, key, next_version, digest, payload_json, now),
+                    )
+                    for src in all_sources:
+                        conn.execute(
+                            "INSERT INTO memory_sources (scope, namespace, key, version, source_id) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (scope, namespace, key, next_version, src),
+                        )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+        return MemoryEntry(
+            scope=scope,
+            namespace=namespace,
+            key=key,
+            version=next_version,
+            digest=digest,
+            payload=payload,
+            sources=tuple(all_sources),
+        )
+
+    def memory_read(
+        self,
+        scope: str,
+        namespace: str,
+        key: str,
+        reader_session_id: str,
+        version: int | None = None,
+        strict: bool = True,
+        reader_invocation_id: str = "",
+        reader_delegation_key: DelegationKey | None = None,
+    ) -> MemoryReadResult:
+        """Read a scope+version-bound memory entry and commit its labels into the reader before returning."""
+        if not scope or not namespace or not key:
+            return MemoryReadResult(
+                allowed=False,
+                found=False,
+                rule_id="IFC_MEMORY_INVALID_KEY",
+                reason="Missing scope, namespace, or key for managed memory read.",
+            )
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if version is None:
+                        row = conn.execute(
+                            "SELECT version, digest, payload FROM memory_versions "
+                            "WHERE scope = ? AND namespace = ? AND key = ? "
+                            "ORDER BY version DESC LIMIT 1",
+                            (scope, namespace, key),
+                        ).fetchone()
+                    else:
+                        row = conn.execute(
+                            "SELECT version, digest, payload FROM memory_versions "
+                            "WHERE scope = ? AND namespace = ? AND key = ? AND version = ?",
+                            (scope, namespace, key, int(version)),
+                        ).fetchone()
+                    if row is None:
+                        conn.execute("ROLLBACK")
+                        return MemoryReadResult(
+                            allowed=True,
+                            found=False,
+                            rule_id="IFC_MEMORY_NOT_FOUND",
+                            reason="No managed memory entry found for scope/namespace/key/version.",
+                        )
+                    ver, stored_digest, payload_json = int(row[0]), str(row[1] or ""), str(row[2])
+                    expected_digest = self._memory_digest(scope, namespace, key, ver, payload_json)
+                    if strict and (not stored_digest or not hmac.compare_digest(stored_digest, expected_digest)):
+                        conn.execute("ROLLBACK")
+                        return MemoryReadResult(
+                            allowed=False,
+                            found=True,
+                            version=ver,
+                            digest=stored_digest,
+                            rule_id="IFC_MEMORY_DIGEST_MISMATCH",
+                            reason="Managed memory digest mismatch or missing metadata (fail-closed).",
+                        )
+                    try:
+                        decoded_payload = json.loads(payload_json)
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        return MemoryReadResult(
+                            allowed=False,
+                            found=True,
+                            version=ver,
+                            digest=stored_digest,
+                            rule_id="IFC_MEMORY_CORRUPT_PAYLOAD",
+                            reason="Managed memory payload could not be decoded (fail-closed).",
+                        )
+                    sources = tuple(
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT source_id FROM memory_sources "
+                            "WHERE scope = ? AND namespace = ? AND key = ? AND version = ? "
+                            "ORDER BY source_id ASC",
+                            (scope, namespace, key, ver),
+                        ).fetchall()
+                    )
+                    if sources:
+                        existing_reader = {
+                            str(r[0])
+                            for r in conn.execute(
+                                "SELECT source_tool FROM taint_marks WHERE session_id = ?",
+                                (reader_session_id,),
+                            ).fetchall()
+                        }
+                        for src in sources:
+                            if src not in existing_reader:
+                                conn.execute(
+                                    "INSERT INTO taint_marks (session_id, source_tool, reason, taint_level, ts) "
+                                    "VALUES (?, ?, ?, 'UNTRUSTED', ?)",
+                                    (
+                                        reader_session_id,
+                                        src,
+                                        f"Propagated from managed memory {namespace}/{key}@v{ver}",
+                                        now,
+                                    ),
+                                )
+                        if reader_delegation_key is not None:
+                            for src in sources:
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO delegation_sources "
+                                    "(scope, root_run_id, parent_invocation_id, parent_call_id, source_id) "
+                                    "VALUES (?, ?, ?, ?, ?)",
+                                    (
+                                        reader_delegation_key.scope,
+                                        reader_delegation_key.root_run_id,
+                                        reader_delegation_key.parent_invocation_id,
+                                        reader_delegation_key.parent_call_id,
+                                        src,
+                                    ),
+                                )
+                        if reader_invocation_id:
+                            for src in sources:
+                                conn.execute(
+                                    "INSERT INTO invocation_handoffs (invocation_id, source_tool, scope, session_id, seq) "
+                                    "VALUES (?, ?, ?, ?, 0) "
+                                    "ON CONFLICT(invocation_id, source_tool) DO UPDATE SET "
+                                    "scope = CASE WHEN excluded.scope != '' THEN excluded.scope ELSE invocation_handoffs.scope END, "
+                                    "session_id = CASE WHEN excluded.session_id != '' THEN excluded.session_id ELSE invocation_handoffs.session_id END",
+                                    (reader_invocation_id, src, scope, reader_session_id),
+                                )
+                    conn.execute("COMMIT")
+                except Exception as exc:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    if strict:
+                        return MemoryReadResult(
+                            allowed=False,
+                            found=True,
+                            rule_id="IFC_MEMORY_COMMIT_FAIL",
+                            reason=f"Failed to commit reader provenance on memory read (fail-closed): {exc}",
+                        )
+                    raise
+            finally:
+                conn.close()
+        return MemoryReadResult(
+            allowed=True,
+            found=True,
+            value=decoded_payload,
+            version=ver,
+            digest=stored_digest,
+            sources=sources,
+            rule_id="IFC_MEMORY_ALLOW",
+            reason="Managed memory read verified and provenance committed.",
+        )
+
+    def memory_reset_label(
+        self,
+        scope: str,
+        namespace: str,
+        key: str,
+        payload: Any,
+        trusted_reason: str = "explicit_host_reset",
+    ) -> MemoryEntry:
+        """Explicit trusted host-only declassification that writes a clean new version."""
+        if not trusted_reason or not trusted_reason.strip():
+            raise ValueError("Explicit trusted_reason is required for host label reset.")
+        return self.memory_write(
+            scope=scope,
+            namespace=namespace,
+            key=key,
+            payload=payload,
+            writer_session_id="__trusted_host_reset__",
+            writer_sources=(),
+            carry_forward=False,
+        )
