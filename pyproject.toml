@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "adk-ifc-guard"
-version = "0.4.5"
+version = "0.5.0"
 description = "Zero-dependency deterministic Information-Flow Control (IFC) taint-tracking firewall for Google ADK (google/adk-python), A2A sub-agents, and Google Antigravity CLI (agy)."
 readme = "README.md"
 license = {text = "MIT"}
