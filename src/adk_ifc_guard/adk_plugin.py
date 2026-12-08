@@ -522,14 +522,24 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         invocation_id: str,
         parent_inv_id: str = "",
         delegation_key: DelegationKey | None = None,
+        scope: str = "",
     ) -> None:
+        # 1. Record in-process stop FIRST before any fallible SQLite lookups.
         if invocation_id:
             self._aborted_invocations.add(invocation_id)
         if parent_inv_id:
             self._aborted_invocations.add(parent_inv_id)
         rr = (delegation_key.root_run_id if delegation_key is not None else "") or _ROOT_RUN_ID.get()
+        if not rr and (invocation_id or parent_inv_id):
+            try:
+                rr = self._resolve_root_run_id(invocation_id, parent_inv_id)
+            except Exception:
+                rr = parent_inv_id or invocation_id
         if rr:
             self._aborted_root_runs.add(rr)
+
+        # 2. Write durable SQLite abort by edge key OR directly by (scope, root_run_id).
+        eff_scope = (delegation_key.scope if delegation_key is not None else "") or scope
         if delegation_key is not None:
             try:
                 aborted_invs = self.engine.abort_delegation(delegation_key, propagate_ancestors=True)
@@ -538,6 +548,15 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                         self._aborted_invocations.add(inv)
             except Exception:
                 pass
+        elif eff_scope and rr:
+            try:
+                aborted_invs = self.engine.abort_run(eff_scope, rr)
+                for inv in aborted_invs:
+                    if inv:
+                        self._aborted_invocations.add(inv)
+            except Exception:
+                pass
+
         if invocation_id:
             try:
                 for anc in self.engine.get_ancestor_invocation_ids(invocation_id):
@@ -667,7 +686,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
 
         session_id, invocation_id, scope, parent_inv_id = self._resolve_identity(callback_context)
         if not self._has_complete_raw_identity(callback_context):
-            self._abort_strict_run(invocation_id, parent_inv_id)
+            self._abort_strict_run(invocation_id, parent_inv_id, scope=scope)
             if _genai_types is not None:
                 return _genai_types.Content(
                     role="model",
@@ -843,7 +862,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             if self.strict_mode and parent_inv_id:
                 bound_rec = self._ensure_child_bound(session_id, invocation_id, parent_inv_id, scope=scope)
                 if bound_rec is None:
-                    self._abort_strict_run(invocation_id, parent_inv_id)
+                    self._abort_strict_run(invocation_id, parent_inv_id, scope=scope)
                     self._guard_denied_calls.add((invocation_id, call_id))
                     return {
                         "status": "blocked_by_ifc",
@@ -1011,7 +1030,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 )
                 if self.strict_mode:
                     self._guard_denied_calls.add((invocation_id, call_id))
-                    self._abort_strict_run(invocation_id, parent_inv_id)
+                    self._abort_strict_run(invocation_id, parent_inv_id, scope=scope)
                 return {
                     "status": "blocked_by_ifc",
                     "rule_id": "IFC_FAIL_CLOSED_ERROR",
@@ -1097,7 +1116,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     self._root_run_tokens[(invocation_id, call_id)] = _ROOT_RUN_ID.set(root_run_id)
                 except Exception as exc:
                     self._guard_denied_calls.add((invocation_id, call_id))
-                    self._abort_strict_run(invocation_id, parent_inv_id)
+                    self._abort_strict_run(invocation_id, parent_inv_id, scope=scope)
                     return {
                         "status": "blocked_by_ifc",
                         "rule_id": "IFC_DELEGATION_REGISTER_FAIL",
@@ -1123,7 +1142,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         if self.strict_mode:
             self._guard_denied_calls.discard((invocation_id, call_id))
             if not was_guard_denied and not self._has_complete_raw_identity(tool_context, require_call_id=True):
-                self._abort_strict_run(invocation_id, parent_inv_id)
+                self._abort_strict_run(invocation_id, parent_inv_id, scope=scope)
                 return {
                     "status": "blocked_by_ifc",
                     "rule_id": "IFC_MISSING_IDENTITY",
@@ -1147,9 +1166,17 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     token = self.engine.observe_tool_result(session_id=session_id, tool_name=tool_name, result=result)
                     if parent_inv_id:
                         active_del = self._current_delegation_record(invocation_id, parent_inv_id, scope=scope, session_id=session_id)
+                        if active_del is None:
+                            self._abort_strict_run(invocation_id, parent_inv_id, scope=scope)
+                            return {
+                                "status": "blocked_by_ifc",
+                                "rule_id": "IFC_DELEGATION_UNBOUND",
+                                "reason": "Strict child tool return rejected due to missing or invalid delegation binding (fail-closed).",
+                                "receipt_hmac": "",
+                            }
                         cur_sources = {r.source_tool for r in self.engine.get_taint_records(session_id)}
                         cur_sources.update(token.get("sources", []))
-                        if active_del is not None and cur_sources:
+                        if cur_sources:
                             self.engine.record_delegation_sources(active_del.key, cur_sources)
                 except Exception as exc:
                     active_del = None
@@ -1251,6 +1278,23 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 )
             try:
                 parent_del = self._current_delegation_record(invocation_id, parent_inv_id, scope=scope, session_id=session_id)
+                if parent_inv_id and parent_del is None:
+                    self._abort_strict_run(invocation_id, parent_inv_id, child_dk, scope=scope)
+                    self._emit_trace(
+                        "delegation_aborted",
+                        agent=agent_name,
+                        tool=tool_name,
+                        call_id=call_id,
+                        rule_id="IFC_DELEGATION_UNBOUND",
+                        reason="Nested delegation return rejected due to missing or invalid parent delegation binding (fail-closed).",
+                        is_child=True,
+                    )
+                    return {
+                        "status": "blocked_by_ifc",
+                        "rule_id": "IFC_DELEGATION_UNBOUND",
+                        "reason": "Nested delegation return rejected due to missing or invalid parent delegation binding (fail-closed).",
+                        "receipt_hmac": "",
+                    }
                 ok, merged_sources, ret_rule, ret_reason = self.engine.finalize_delegation_return(
                     key=child_dk,
                     parent_session_id=session_id,
@@ -1361,12 +1405,17 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             except ValueError:
                 _ROOT_RUN_ID.set("")
         child_dk = self._pending_delegations.pop((invocation_id, call_id), None)
+        # Record in-process stop and durable run abort FIRST (never let a SQLite lookup throw before aborting!)
+        self._abort_strict_run(invocation_id, parent_inv_id, child_dk, scope=scope)
         if child_dk is None:
-            active_del = self._current_delegation_record(
-                invocation_id, parent_inv_id, scope=scope, session_id=session_id
-            )
-            child_dk = active_del.key if active_del is not None else None
-        self._abort_strict_run(invocation_id, parent_inv_id, child_dk)
+            try:
+                active_del = self._current_delegation_record(
+                    invocation_id, parent_inv_id, scope=scope, session_id=session_id
+                )
+                if active_del is not None:
+                    self._abort_strict_run(invocation_id, parent_inv_id, active_del.key, scope=scope)
+            except Exception:
+                pass
         return None
 
     async def after_model_callback(

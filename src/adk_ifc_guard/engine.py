@@ -1773,6 +1773,44 @@ class IfcTaintEngine:
     # v0.5.0 Strict Mode: Least-Privilege Delegation Tool Allowlist (#2)
     # ------------------------------------------------------------------
 
+
+    def abort_run(self, scope: str, root_run_id: str) -> list[str]:
+        """Durably abort all active (PENDING/BOUND) delegations in (scope, root_run_id) without requiring a single edge key."""
+        if not scope or not root_run_id:
+            return []
+        now = time.time()
+        aborted_invs: list[str] = []
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    rows = conn.execute(
+                        "SELECT parent_invocation_id, child_invocation_id FROM delegations "
+                        "WHERE scope = ? AND root_run_id = ? AND status IN ('PENDING', 'BOUND')",
+                        (scope, root_run_id),
+                    ).fetchall()
+                    for pinv, cinv in rows:
+                        if pinv and str(pinv) not in aborted_invs:
+                            aborted_invs.append(str(pinv))
+                        if cinv and str(cinv) not in aborted_invs:
+                            aborted_invs.append(str(cinv))
+                    conn.execute(
+                        "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
+                        "WHERE scope = ? AND root_run_id = ? AND status IN ('PENDING', 'BOUND')",
+                        (now, scope, root_run_id),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+        return aborted_invs
+
     def get_delegation_tools(self, key: DelegationKey) -> set[str]:
         with self._lock:
             conn = self._connect()

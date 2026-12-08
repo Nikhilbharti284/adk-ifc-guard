@@ -1152,3 +1152,130 @@ def test_strict_memory_overwrite_rejects_unsigned_or_label_stripped_predecessor(
         scope='["app1","u1"]', namespace="ns", key="stripped_k", payload="host_verified", trusted_reason="audit_reset"
     )
     assert e_reset.version == 2 and e_reset.sources == ()
+
+
+def test_strict_reverse_order_successful_sibling_returns_and_monotonicity(tmp_path: Path) -> None:
+    """Reverse-order successful sibling returns pair to exact parent_call_id and a late clean sibling cannot clear taint."""
+    engine = IfcTaintEngine(db_path=tmp_path / "strict_rev_ok.sqlite3")
+    tool_a = SimpleNamespace(name="sib_a", agent=SimpleNamespace(name="sib_a"))
+    tool_b = SimpleNamespace(name="sib_b", agent=SimpleNamespace(name="sib_b"))
+    tool_c = SimpleNamespace(name="sib_c", agent=SimpleNamespace(name="sib_c"))
+
+    plugin = AdkIfcGuardPlugin(
+        engine=engine,
+        strict_mode=True,
+        policy_revision="rev-1",
+        root_tool_grants={"agent:a", "agent:b", "agent:c"},
+        delegation_tool_grants={"agent:a": set(), "agent:b": set(), "agent:c": set()},
+    )
+    plugin.register_tool(tool_a, "agent:a")
+    plugin.register_tool(tool_b, "agent:b")
+    plugin.register_tool(tool_c, "agent:c")
+
+    scope = '["app","u1"]'
+    parent_sid = '["app","u1","ps_rev"]'
+    parent_inv = "inv-rev-1"
+    parent_state: dict[str, Any] = {}
+
+    def _ctx(call_id: str) -> Any:
+        return SimpleNamespace(
+            session=SimpleNamespace(id="ps_rev", app_name="app", user_id="u1"),
+            invocation_id=parent_inv,
+            parent_invocation_id="",
+            function_call_id=call_id,
+            agent_name="parent",
+            state=parent_state,
+        )
+
+    async def _run() -> None:
+        # Dispatch A then B
+        assert await plugin.before_tool_callback(tool=tool_a, tool_args={}, tool_context=_ctx("call-A")) is None
+        dk_a = DelegationKey(scope, parent_inv, parent_inv, "call-A")
+        engine.bind_delegation_child(dk_a, '["app","u1","ca"]', "inv-rev-a")
+        engine.mark_tainted('["app","u1","ca"]', "read_external_doc", "fixture")
+
+        assert await plugin.before_tool_callback(tool=tool_b, tool_args={}, tool_context=_ctx("call-B")) is None
+        dk_b = DelegationKey(scope, parent_inv, parent_inv, "call-B")
+        engine.bind_delegation_child(dk_b, '["app","u1","cb"]', "inv-rev-b")
+
+        # Return in REVERSE order: B returns clean first, then A returns tainted
+        assert await plugin.after_tool_callback(
+            tool=tool_b, tool_args={}, tool_context=_ctx("call-B"), result={"summary": "clean B"}
+        ) is None
+        assert engine.is_tainted(parent_sid) is False
+
+        assert await plugin.after_tool_callback(
+            tool=tool_a, tool_args={}, tool_context=_ctx("call-A"), result={"summary": "neutral A"}
+        ) is None
+        assert {r.source_tool for r in engine.get_taint_records(parent_sid)} == {"read_external_doc"}
+
+        # Late clean sibling C cannot clear parent taint (monotonicity)
+        assert await plugin.before_tool_callback(tool=tool_c, tool_args={}, tool_context=_ctx("call-C")) is None
+        dk_c = DelegationKey(scope, parent_inv, parent_inv, "call-C")
+        engine.bind_delegation_child(dk_c, '["app","u1","cc"]', "inv-rev-c")
+        assert await plugin.after_tool_callback(
+            tool=tool_c, tool_args={}, tool_context=_ctx("call-C"), result={"summary": "clean C"}
+        ) is None
+        assert "read_external_doc" in {r.source_tool for r in engine.get_taint_records(parent_sid)}
+
+        rec_a = engine.get_delegation(dk_a)
+        rec_b = engine.get_delegation(dk_b)
+        assert rec_a is not None and rec_a.status == "RETURNED" and rec_a.sources == ("read_external_doc",)
+        assert rec_b is not None and rec_b.status == "RETURNED" and rec_b.sources == ()
+
+    asyncio.run(_run())
+
+
+def test_strict_unbound_return_hard_denies_and_durably_aborts_run_without_key(tmp_path: Path) -> None:
+    """Missing/invalid binding on ordinary child return hard-denies and durably aborts active run edges by (scope, root_run_id)."""
+    engine = IfcTaintEngine(db_path=tmp_path / "strict_unbound_ret.sqlite3")
+    tool_a = SimpleNamespace(name="sib_a", agent=SimpleNamespace(name="sib_a"))
+    ft_leaf = FunctionTool(lambda x: {"x": x})
+
+    plugin = AdkIfcGuardPlugin(
+        engine=engine,
+        strict_mode=True,
+        policy_revision="rev-1",
+        root_tool_grants={"agent:a"},
+        delegation_tool_grants={"agent:a": {"tool:leaf"}},
+    )
+    plugin.register_tool(tool_a, "agent:a")
+    plugin.register_tool(ft_leaf, "tool:leaf")
+
+    scope = '["app","u1"]'
+    parent_inv = "inv-root-abort"
+
+    async def _run() -> None:
+        p_ctx = SimpleNamespace(
+            session=SimpleNamespace(id="ps_u", app_name="app", user_id="u1"),
+            invocation_id=parent_inv,
+            parent_invocation_id="",
+            function_call_id="call-parent-1",
+            agent_name="root",
+            state={},
+        )
+        assert await plugin.before_tool_callback(tool=tool_a, tool_args={}, tool_context=p_ctx) is None
+        dk = DelegationKey(scope, parent_inv, parent_inv, "call-parent-1")
+        engine.bind_delegation_child(dk, '["app","u1","cs_real"]', "inv-child-real")
+
+        # Ordinary child tool return with MISMATCHED child session -> MUST hard-deny AND durably abort run in SQLite!
+        bad_ret_ctx = SimpleNamespace(
+            session=SimpleNamespace(id="cs_spoofed", app_name="app", user_id="u1"),
+            invocation_id="inv-child-real",
+            parent_invocation_id=parent_inv,
+            function_call_id="call-leaf-1",
+            agent_name="child",
+            state={},
+        )
+        res = await plugin.after_tool_callback(
+            tool=ft_leaf, tool_args={"x": "1"}, tool_context=bad_ret_ctx, result={"raw": "LEAK_ME_NOT"}
+        )
+        assert isinstance(res, dict)
+        assert res["rule_id"] == "IFC_DELEGATION_UNBOUND"
+        assert "LEAK_ME_NOT" not in json.dumps(res)
+
+        # Durable SQLite row for the active run MUST now be ABORTED even though no DelegationKey was passed!
+        rec = engine.get_delegation(dk)
+        assert rec is not None and rec.status == "ABORTED"
+
+    asyncio.run(_run())

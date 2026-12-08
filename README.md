@@ -2,7 +2,7 @@
 
 Zero-dependency, deterministic Information-Flow Control (IFC) taint-tracking firewall for Google ADK (`google/adk-python`), `AgentTool` sub-agent handoffs, and Google Antigravity CLI (`agy`).
 
-[![tests](https://img.shields.io/badge/tests-58%20passed-brightgreen)](#run-tests)
+[![tests](https://img.shields.io/badge/tests-60%20passed-brightgreen)](#run-tests)
 
 ## The problem
 
@@ -78,12 +78,12 @@ Tested with `google-adk==2.15.1` and `pytest==9.2.0`:
 PYTHONPATH=src pytest -v
 ```
 
-**58 tests** pass (0 failed, 0 skipped):
+**60 tests** pass (0 failed, 0 skipped):
 - **26 unit & CLI tests** (`tests/test_adk_ifc_guard.py`): clean vs. tainted sessions, MCP catch-all, symlink self-tamper escapes, Base64/Hex/Unicode-TAG de-obfuscation, secret egress blocking, signed/forged/expired A2A headers, state-key deletion/rollback/forgery, post-block false-completion vs. honest refusal, malformed `agy` JSON, and a 10-thread SQLite WAL stress test.
 - **17 offline real-ADK integration & callback tests** (`tests/test_adk_real_integration.py`):
   - **4 full `Runner` tests** (deterministic `BaseLlm` + `App` + `Runner` → `AgentTool` → child tool): tainted attack run (child tool body invoked 0 times), clean control run (invoked 1 time), honest child denial propagating to parent via SQLite without English text matching, and `StreamingMode.SSE`.
   - **13 targeted real-ADK callback & concurrency tests**: fresh `State` wrappers, stale same-source token replay, cross-turn persistence, user/session isolation + `:` delimiter-collision safety, scope mismatch rejection, invocation-scoped post-block checks, fresh-child missing-token & present-valid-clean-token rejection via `_parent_invocation_id`, 8-engine concurrent SQLite sequence monotonicity (400/400 distinct seqs), honest hold/question preservation (`"Deployment is on hold."`, `"Was it deployed?"`), `invocation_id`-bound receipt HMACs, fail-closed exception receipt protection, `clear_session` handoff/child-denial cleanup, reverse-order parent call-ID binding, and overlapping parallel `ContextVar` delegation attribution.
-- **15 hardened strict-mode v0.5.0 regression tests** (`tests/test_adk_strict_v05.py`):
+- **17 hardened strict-mode v0.5.0 regression tests** (`tests/test_adk_strict_v05.py`):
   - Real `v0.4.5`-schema fixture DB backward-compatibility verification.
   - Real offline 3-hop `Runner` tests (grandparent → parent → child) where a tainted child returns a neutral summary and both parent and grandparent are labeled and blocked before their next decision; reverse-order siblings with exact `parent_call_id` binding and monotonicity; missing delegation record and injected SQLite commit error preventing publication; all-clean 3-hop control.
   - Least-privilege tool allowlist invocation-counter tests: clean child granted read (`1x`) vs. ungranted export (`0x`), grandchild unable to regain a grant its parent lacks (`0x`), swapped tool object with identical name (`0x`), and failed authorization write leaving mock tool uncalled (`0x`).
