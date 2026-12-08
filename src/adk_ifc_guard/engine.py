@@ -1536,6 +1536,26 @@ class IfcTaintEngine:
                             "Missing delegation record on return (fail-closed).",
                         )
                     rec_parent_sid, child_sid, child_inv, policy_rev, status = row
+                    aborted_any = conn.execute(
+                        "SELECT 1 FROM delegations WHERE scope = ? AND root_run_id = ? AND status = 'ABORTED' LIMIT 1",
+                        (key.scope, key.root_run_id),
+                    ).fetchone()
+                    if aborted_any is not None:
+                        if str(status) in ("PENDING", "BOUND"):
+                            conn.execute(
+                                "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
+                                "WHERE scope = ? AND root_run_id = ? AND status IN ('PENDING', 'BOUND')",
+                                (now, key.scope, key.root_run_id),
+                            )
+                            conn.execute("COMMIT")
+                        else:
+                            conn.execute("ROLLBACK")
+                        return (
+                            False,
+                            set(),
+                            "IFC_WORKFLOW_ABORTED",
+                            "Strict run was aborted by another delegation edge; return withheld (fail-closed).",
+                        )
                     if str(status) != "BOUND" or not child_sid or not child_inv:
                         if str(status) == "PENDING":
                             conn.execute(
@@ -1705,7 +1725,7 @@ class IfcTaintEngine:
                 conn.close()
 
     def abort_delegation(self, key: DelegationKey, propagate_ancestors: bool = True) -> list[str]:
-        """Checked transition (PENDING/BOUND -> ABORTED); optionally aborts active ancestor delegations too."""
+        """Checked transition (PENDING/BOUND -> ABORTED) for this delegation, ancestors, and all active edges in root_run_id."""
         now = time.time()
         aborted_invs: list[str] = [key.parent_invocation_id]
         with self._lock:
@@ -1713,36 +1733,31 @@ class IfcTaintEngine:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    conn.execute(
-                        "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
-                        "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? "
-                        "AND parent_call_id = ? AND status IN ('PENDING', 'BOUND')",
-                        (now, key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
-                    )
                     if propagate_ancestors:
-                        cur_inv = key.parent_invocation_id
-                        seen = {cur_inv}
-                        while cur_inv:
-                            anc = conn.execute(
-                                "SELECT scope, root_run_id, parent_invocation_id, parent_call_id, status "
-                                "FROM delegations WHERE child_invocation_id = ?",
-                                (cur_inv,),
-                            ).fetchone()
-                            if anc is None:
-                                break
-                            if str(anc[4]) in ("PENDING", "BOUND"):
-                                conn.execute(
-                                    "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
-                                    "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? "
-                                    "AND parent_call_id = ? AND status IN ('PENDING', 'BOUND')",
-                                    (now, str(anc[0]), str(anc[1]), str(anc[2]), str(anc[3])),
-                                )
-                            next_inv = str(anc[2])
-                            if next_inv in seen:
-                                break
-                            seen.add(next_inv)
-                            aborted_invs.append(next_inv)
-                            cur_inv = next_inv
+                        # Abort ALL active (PENDING/BOUND) edges in the same (scope, root_run_id)
+                        # so neither ancestors nor already-running siblings can publish after an abort.
+                        rows = conn.execute(
+                            "SELECT parent_invocation_id, child_invocation_id FROM delegations "
+                            "WHERE scope = ? AND root_run_id = ? AND status IN ('PENDING', 'BOUND')",
+                            (key.scope, key.root_run_id),
+                        ).fetchall()
+                        for pinv, cinv in rows:
+                            if pinv and str(pinv) not in aborted_invs:
+                                aborted_invs.append(str(pinv))
+                            if cinv and str(cinv) not in aborted_invs:
+                                aborted_invs.append(str(cinv))
+                        conn.execute(
+                            "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
+                            "WHERE scope = ? AND root_run_id = ? AND status IN ('PENDING', 'BOUND')",
+                            (now, key.scope, key.root_run_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
+                            "WHERE scope = ? AND root_run_id = ? AND parent_invocation_id = ? "
+                            "AND parent_call_id = ? AND status IN ('PENDING', 'BOUND')",
+                            (now, key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id),
+                        )
                     conn.execute("COMMIT")
                 except Exception:
                     try:
@@ -1877,14 +1892,43 @@ class IfcTaintEngine:
 
                     prev_sources: set[str] = set()
                     if carry_forward and prev_version > 0:
-                        prev_sources = {
+                        prev_row = conn.execute(
+                            "SELECT digest, payload, auth_hmac FROM memory_versions "
+                            "WHERE scope = ? AND namespace = ? AND key = ? AND version = ?",
+                            (scope, namespace, key, prev_version),
+                        ).fetchone()
+                        if prev_row is None:
+                            raise RuntimeError("Missing predecessor memory version metadata on overwrite (fail-closed).")
+                        prev_digest, prev_payload_json, prev_hmac = (
+                            str(prev_row[0] or ""),
+                            str(prev_row[1]),
+                            str(prev_row[2] or ""),
+                        )
+                        prev_sources_list = sorted(
                             str(r[0])
                             for r in conn.execute(
                                 "SELECT source_id FROM memory_sources "
-                                "WHERE scope = ? AND namespace = ? AND key = ? AND version = ?",
+                                "WHERE scope = ? AND namespace = ? AND key = ? AND version = ? "
+                                "ORDER BY source_id ASC",
                                 (scope, namespace, key, prev_version),
                             ).fetchall()
-                        }
+                        )
+                        exp_prev_digest = self._memory_digest(
+                            scope, namespace, key, prev_version, prev_payload_json
+                        )
+                        exp_prev_hmac = self._memory_auth_hmac(
+                            scope, namespace, key, prev_version, exp_prev_digest, prev_sources_list
+                        )
+                        if (
+                            not prev_digest
+                            or not hmac.compare_digest(prev_digest, exp_prev_digest)
+                            or not prev_hmac
+                            or not hmac.compare_digest(prev_hmac, exp_prev_hmac)
+                        ):
+                            raise RuntimeError(
+                                "Refused ordinary overwrite of unsigned or unverifiable predecessor memory version (fail-closed)."
+                            )
+                        prev_sources = set(prev_sources_list)
 
                     writer_db_sources = {
                         str(r[0])

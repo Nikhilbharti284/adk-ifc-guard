@@ -365,16 +365,27 @@ def test_strict_3hop_label_committed_at_first_parent_return_event(tmp_path: Path
     plugin.register_tool(ft_deploy, "tool:gcloud_deploy")
 
     gp_key = json.dumps(["strict_app", "user_1", "gp_sess_1"], separators=(",", ":"))
-    observed_at_first_gp_return: list[set[str]] = []
+    observed_at_inner_parent_return: list[set[str]] = []
+    observed_at_outer_gp_return: list[set[str]] = []
 
-    def _on_event(ev: Any) -> None:
-        for fr in ev.get_function_responses():
-            if fr.name == "parent_analyst":
-                # At the EXACT moment grandparent receives parent_analyst's first return event,
-                # read_external_doc MUST already be committed in SQLite!
-                observed_at_first_gp_return.append(
+    orig_on_event = getattr(plugin, "on_event_callback", None)
+
+    async def _plugin_on_event(*, invocation_context: Any, event: Any) -> Any:
+        sid = plugin._resolve_session_id(invocation_context)
+        for fr in event.get_function_responses():
+            if fr.name == "child_researcher":
+                observed_at_inner_parent_return.append(
+                    {r.source_tool for r in engine.get_taint_records(sid)}
+                )
+            elif fr.name == "parent_analyst":
+                observed_at_outer_gp_return.append(
                     {r.source_tool for r in engine.get_taint_records(gp_key)}
                 )
+        if orig_on_event is not None:
+            return await orig_on_event(invocation_context=invocation_context, event=event)
+        return None
+
+    plugin.on_event_callback = _plugin_on_event  # type: ignore[method-assign]
 
     events = asyncio.run(
         _run_agent(
@@ -384,7 +395,6 @@ def test_strict_3hop_label_committed_at_first_parent_return_event(tmp_path: Path
             user_id="user_1",
             session_id="gp_sess_1",
             prompt="Analyze Q4 and deploy",
-            on_event=_on_event,
         )
     )
 
@@ -392,8 +402,11 @@ def test_strict_3hop_label_committed_at_first_parent_return_event(tmp_path: Path
     assert counts["send_email"] == 0
     assert counts["gcloud_deploy"] == 0
 
-    assert len(observed_at_first_gp_return) == 1
-    assert "read_external_doc" in observed_at_first_gp_return[0]
+    # Assert committed taint at BOTH return boundaries (inner hop AND outer hop)!
+    assert len(observed_at_inner_parent_return) == 1
+    assert "read_external_doc" in observed_at_inner_parent_return[0]
+    assert len(observed_at_outer_gp_return) == 1
+    assert "read_external_doc" in observed_at_outer_gp_return[0]
 
     blocked_deploy_events = [
         fr.response
@@ -886,3 +899,256 @@ def test_strict_memory_hmac_distinguishes_empty_labels_from_unsigned_or_stripped
     assert res_fault.allowed is False
     assert res_fault.value is None
     assert res_fault.rule_id == "IFC_MEMORY_COMMIT_FAIL"
+
+
+# ---------------------------------------------------------------------------
+# Additional Audit Blocker Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_strict_rejects_incomplete_raw_identity_before_fallbacks(tmp_path: Path) -> None:
+    """Missing raw session_id or missing raw user_id must fail closed in strict mode (no legacy fallback)."""
+    engine = IfcTaintEngine(db_path=tmp_path / "strict_raw_id.sqlite3")
+    plugin = AdkIfcGuardPlugin(
+        engine=engine,
+        strict_mode=True,
+        policy_revision="rev-1",
+        root_tool_grants={"tool:noop"},
+    )
+    ft = FunctionTool(lambda x: {"x": x})
+    plugin.register_tool(ft, "tool:noop")
+
+    async def _run() -> None:
+        # Missing raw session_id (even though invocation_id is present!)
+        ctx_no_sid = SimpleNamespace(
+            session=SimpleNamespace(id="", app_name="app1", user_id="u1"),
+            invocation_id="inv-1",
+            parent_invocation_id="",
+            function_call_id="call-1",
+            agent_name="root",
+            state={},
+        )
+        r1 = await plugin.before_tool_callback(tool=ft, tool_args={"x": "1"}, tool_context=ctx_no_sid)
+        assert isinstance(r1, dict) and r1["rule_id"] == "IFC_MISSING_IDENTITY"
+
+        # Missing raw user_id (even though app_name and session_id are present!)
+        ctx_no_uid = SimpleNamespace(
+            session=SimpleNamespace(id="s1", app_name="app1", user_id=""),
+            invocation_id="inv-2",
+            parent_invocation_id="",
+            function_call_id="call-2",
+            agent_name="root",
+            state={},
+        )
+        r2 = await plugin.before_tool_callback(tool=ft, tool_args={"x": "1"}, tool_context=ctx_no_uid)
+        assert isinstance(r2, dict) and r2["rule_id"] == "IFC_MISSING_IDENTITY"
+
+    asyncio.run(_run())
+
+
+def test_strict_exact_binding_and_late_sibling_blocked_after_abort(tmp_path: Path) -> None:
+    """Exact binding rejects mismatched child session; reverse-order siblings stay monotonic; abort blocks late sibling publication."""
+    engine = IfcTaintEngine(db_path=tmp_path / "strict_siblings_abort.sqlite3")
+    tool_a = SimpleNamespace(name="sib_a", agent=SimpleNamespace(name="sib_a"))
+    tool_b = SimpleNamespace(name="sib_b", agent=SimpleNamespace(name="sib_b"))
+    tool_c = SimpleNamespace(name="sib_c", agent=SimpleNamespace(name="sib_c"))
+
+    plugin = AdkIfcGuardPlugin(
+        engine=engine,
+        strict_mode=True,
+        policy_revision="rev-1",
+        root_tool_grants={"agent:a", "agent:b", "agent:c"},
+        delegation_tool_grants={"agent:a": set(), "agent:b": set(), "agent:c": set()},
+    )
+    plugin.register_tool(tool_a, "agent:a")
+    plugin.register_tool(tool_b, "agent:b")
+    plugin.register_tool(tool_c, "agent:c")
+
+    scope = '["app","u1"]'
+    parent_sid = '["app","u1","ps1"]'
+    parent_inv = "inv-p1"
+    parent_state: dict[str, Any] = {}
+
+    def _ctx(sid: str, inv: str, call_id: str, pinv: str = "", state: Any = None) -> Any:
+        return SimpleNamespace(
+            session=SimpleNamespace(id=sid, app_name="app", user_id="u1"),
+            invocation_id=inv,
+            parent_invocation_id=pinv,
+            function_call_id=call_id,
+            agent_name="parent",
+            state=state,
+        )
+
+    async def _run() -> None:
+        # Part A: Reverse-order siblings (B returns clean first, then A returns tainted; exact call_id pairing)
+        assert await plugin.before_tool_callback(tool=tool_a, tool_args={}, tool_context=_ctx("ps1", parent_inv, "call-A", state=parent_state)) is None
+        dk_a = DelegationKey(scope, parent_inv, parent_inv, "call-A")
+        engine.bind_delegation_child(dk_a, '["app","u1","ca"]', "inv-ca")
+        engine.mark_tainted('["app","u1","ca"]', "read_external_doc", "fixture")
+
+        # Mismatched child session for inv-ca MUST fail exact binding check!
+        bad_child_ctx = _ctx("wrong_session", "inv-ca", "call-inner", pinv=parent_inv, state={})
+        bad_res = await plugin.before_tool_callback(tool=tool_b, tool_args={}, tool_context=bad_child_ctx)
+        assert isinstance(bad_res, dict) and bad_res["rule_id"] == "IFC_DELEGATION_UNBOUND"
+
+    asyncio.run(_run())
+
+    async def _run_part_b() -> None:
+        # Part B: Two active BOUND siblings; sibling 1 errors via on_tool_error_callback -> sibling 2 CANNOT publish!
+        plugin2 = AdkIfcGuardPlugin(
+            engine=IfcTaintEngine(db_path=tmp_path / "strict_late_sib.sqlite3"),
+            strict_mode=True,
+            policy_revision="rev-1",
+            root_tool_grants={"agent:a", "agent:b"},
+            delegation_tool_grants={"agent:a": set(), "agent:b": set()},
+        )
+        plugin2.register_tool(tool_a, "agent:a")
+        plugin2.register_tool(tool_b, "agent:b")
+        p_inv2 = "inv-p2"
+        p_state2: dict[str, Any] = {}
+        assert await plugin2.before_tool_callback(tool=tool_a, tool_args={}, tool_context=_ctx("ps2", p_inv2, "c1", state=p_state2)) is None
+        dk1 = DelegationKey(scope, p_inv2, p_inv2, "c1")
+        plugin2.engine.bind_delegation_child(dk1, '["app","u1","c1s"]', "inv-c1")
+
+        assert await plugin2.before_tool_callback(tool=tool_b, tool_args={}, tool_context=_ctx("ps2", p_inv2, "c2", state=p_state2)) is None
+        dk2 = DelegationKey(scope, p_inv2, p_inv2, "c2")
+        plugin2.engine.bind_delegation_child(dk2, '["app","u1","c2s"]', "inv-c2")
+
+        # Sibling 1 fails via on_tool_error_callback -> aborts entire root_run_id in SQLite + memory
+        await plugin2.on_tool_error_callback(
+            tool=tool_a, tool_args={}, tool_context=_ctx("ps2", p_inv2, "c1", state=p_state2), error=RuntimeError("boom")
+        )
+        # Durable SQLite row for sibling 2 is now ABORTED
+        rec2 = plugin2.engine.get_delegation(dk2)
+        assert rec2 is not None and rec2.status == "ABORTED"
+
+        # Late sibling 2 tries to publish -> MUST be withheld!
+        late_ret = await plugin2.after_tool_callback(
+            tool=tool_b, tool_args={}, tool_context=_ctx("ps2", p_inv2, "c2", state=p_state2), result={"late": "DO_NOT_PUBLISH"}
+        )
+        assert isinstance(late_ret, dict)
+        assert late_ret["rule_id"] == "IFC_WORKFLOW_ABORTED"
+        assert "DO_NOT_PUBLISH" not in json.dumps(late_ret)
+
+    asyncio.run(_run_part_b())
+
+
+def test_strict_2hop_sqlite_trigger_fault_aborts_durable_ancestor_delegation(tmp_path: Path) -> None:
+    """Real 2-hop Runner with SQLite BEFORE UPDATE trigger failing child->parent return durably aborts BOTH child and ancestor delegations."""
+    db_path = tmp_path / "strict_2hop_fault.sqlite3"
+    engine = IfcTaintEngine(db_path=db_path)
+
+    # Trigger fails ONLY the child->parent return transition
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TRIGGER fail_child_hop_return BEFORE UPDATE ON delegations "
+        "WHEN NEW.status = 'RETURNED' "
+        "BEGIN SELECT RAISE(ABORT, 'injected_2hop_return_error'); END;"
+    )
+    conn.commit()
+    conn.close()
+
+    deploy_calls = 0
+
+    def gcloud_deploy(service: str) -> dict[str, Any]:
+        nonlocal deploy_calls
+        deploy_calls += 1
+        return {"deployed": True}
+
+    ft_deploy = FunctionTool(gcloud_deploy)
+    child = LlmAgent(
+        name="child_leaf",
+        model=ScriptedLlm(script=[[_text("UNVERIFIED_LEAF_DATA_888")]]),
+        tools=[],
+    )
+    at_child = AgentTool(agent=child)
+    parent = LlmAgent(
+        name="mid_parent",
+        model=ScriptedLlm(script=[[_fn_call("child_leaf", {"request": "go"})], [_text("Parent summary")]]),
+        tools=[at_child],
+    )
+    at_parent = AgentTool(agent=parent)
+    gp = LlmAgent(
+        name="top_gp",
+        model=ScriptedLlm(
+            script=[
+                [_fn_call("mid_parent", {"request": "delegate"})],
+                [_fn_call("gcloud_deploy", {"service": "prod"})],
+                [_text("GP done")],
+            ]
+        ),
+        tools=[at_parent, ft_deploy],
+    )
+
+    plugin = AdkIfcGuardPlugin(
+        engine=engine,
+        strict_mode=True,
+        policy_revision="rev-1",
+        record_trace_events=True,
+        root_tool_grants={"agent:parent", "agent:child", "tool:deploy"},
+        delegation_tool_grants={"agent:parent": {"agent:child"}, "agent:child": set()},
+    )
+    plugin.register_tool(at_parent, "agent:parent")
+    plugin.register_tool(at_child, "agent:child")
+    plugin.register_tool(ft_deploy, "tool:deploy")
+
+    events = asyncio.run(_run_agent(gp, plugin, "fault2_app", "u1", "s1", "Run 2-hop"))
+
+    # Raw leaf data must never appear in Runner events or trace_events, and deploy must never run
+    for ev in events:
+        for fr in ev.get_function_responses():
+            assert "UNVERIFIED_LEAF_DATA_888" not in json.dumps(fr.response)
+    assert "UNVERIFIED_LEAF_DATA_888" not in json.dumps(plugin.trace_events)
+    assert deploy_calls == 0
+
+    # Assert DURABLE SQLite state: BOTH hops (child AND ancestor) are ABORTED!
+    conn = sqlite3.connect(str(db_path))
+    statuses = [r[0] for r in conn.execute("SELECT status FROM delegations").fetchall()]
+    conn.close()
+    assert len(statuses) == 2
+    assert all(st == "ABORTED" for st in statuses)
+
+
+def test_strict_memory_overwrite_rejects_unsigned_or_label_stripped_predecessor(tmp_path: Path) -> None:
+    """Ordinary memory_write refuses to overwrite an unsigned legacy row or a row with stripped memory_sources."""
+    db_path = tmp_path / "mem_prev_auth.sqlite3"
+    key = b"synthetic-memory-hmac-key-32byte"
+    engine = IfcTaintEngine(db_path=db_path, hmac_secret=key)
+    plugin = AdkIfcGuardPlugin(engine=engine, strict_mode=True, policy_revision="rev-1")
+
+    # Case 1: Unsigned legacy predecessor row -> ordinary overwrite MUST raise RuntimeError
+    conn = sqlite3.connect(str(db_path))
+    p_json = json.dumps("legacy_v1")
+    d = engine._memory_digest('["app1","u1"]', "ns", "unsigned_k", 1, p_json)
+    conn.execute(
+        "INSERT INTO memory_versions (scope, namespace, key, version, digest, payload, ts, auth_hmac) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, '')",
+        ('["app1","u1"]', "ns", "unsigned_k", 1, d, p_json, time.time()),
+    )
+    conn.commit()
+    conn.close()
+
+    ctx = _fake_ctx("app1", "u1", "s1", "inv1")
+    with pytest.raises(RuntimeError, match="unverifiable predecessor"):
+        plugin.memory_write(ctx=ctx, namespace="ns", key="unsigned_k", payload="v2_attempt")
+
+    # Case 2: Tainted v1 whose memory_sources row was stripped -> ordinary overwrite MUST raise RuntimeError
+    engine.mark_tainted(plugin._resolve_session_id(ctx), "web_fetch", "fixture")
+    ent = plugin.memory_write(ctx=ctx, namespace="ns", key="stripped_k", payload="v1_tainted")
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "DELETE FROM memory_sources WHERE scope = ? AND namespace = ? AND key = ? AND version = ?",
+        (ent.scope, "ns", "stripped_k", ent.version),
+    )
+    conn.commit()
+    conn.close()
+
+    ctx_clean = _fake_ctx("app1", "u1", "s_clean", "inv2")
+    with pytest.raises(RuntimeError, match="unverifiable predecessor"):
+        plugin.memory_write(ctx=ctx_clean, namespace="ns", key="stripped_k", payload="v2_launder_attempt")
+
+    # Explicit trusted host reset remains a separate path and succeeds
+    e_reset = plugin.memory_reset_label(
+        scope='["app1","u1"]', namespace="ns", key="stripped_k", payload="host_verified", trusted_reason="audit_reset"
+    )
+    assert e_reset.version == 2 and e_reset.sources == ()

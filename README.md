@@ -2,7 +2,7 @@
 
 Zero-dependency, deterministic Information-Flow Control (IFC) taint-tracking firewall for Google ADK (`google/adk-python`), `AgentTool` sub-agent handoffs, and Google Antigravity CLI (`agy`).
 
-[![tests](https://img.shields.io/badge/tests-54%20passed-brightgreen)](#run-tests)
+[![tests](https://img.shields.io/badge/tests-58%20passed-brightgreen)](#run-tests)
 
 ## The problem
 
@@ -18,7 +18,7 @@ If an agent reads untrusted content (web page, email, MCP tool output) and deleg
 ## Features
 
 - **Real Google ADK `BasePlugin` (`AdkIfcGuardPlugin`)**: works with ADK's `State` interface (duck-typed `get`/`__setitem__`), uses `temp:ifc_guard_taint` (which ADK 2.15.1 `AgentTool` forwards to child runs via `state_delta`), enforces atomic SQLite monotonic `seq` + mandatory parent-handoff taint floor on every `before_tool_callback` read, propagates structured child denials in SQLite, binds `invocation_id` into receipt HMACs, and rewrites false post-block completion claims in `after_model_callback` using real `LlmResponse` objects.
-- **Opt-in Strict Mode (v0.5.0, local unary ADK workflows only)** — default `strict_mode=False` keeps `v0.4.5` behavior 100% unchanged:
+- **Opt-in Strict Mode (v0.5.0, local unary ADK workflows only)** — default `strict_mode=False` preserves `v0.4.5` runtime behavior while adding additive SQLite tables:
   - **Bidirectional multi-hop delegation trust**: SQLite `delegations` (keyed by `(scope, root_run_id, parent_invocation_id, parent_call_id)`) and `delegation_sources` bind each child session/invocation before it runs and atomically union child sources into the parent (and ancestor delegations) *before* publishing the child's return. Labels are monotonic; a missing bound record or SQLite commit error withholds the result and aborts that strict workflow.
   - **Least-privilege delegation tool allowlist**: SQLite `delegation_tools` and `tool_authorizations` enforce a strict 1-to-1 bijection between **host-registered ADK tool wrapper objects** (`FunctionTool`/`AgentTool`) and canonical IDs (`plugin.register_tool(...)`, never arbitrary wrappers, model-supplied text, or agent names) and `policy_revision`. Each child's effective grant is the strict intersection `parent_grant ∩ child_grant`, enforced even for clean children without holding SQLite locks across tool execution.
   - **Managed memory provenance**: SQLite `memory_versions` and `memory_sources` persist versioned payloads, SHA-256 digests, HMAC-SHA256 authenticated metadata (`auth_hmac` over canonical scope/namespace/key/version/digest/sorted_sources), and source labels in a single transaction (`plugin.memory_write` / `plugin.memory_read`). Reads bind to exact scope and version, commit stored labels into the reader before returning the value, carry labels forward monotonically on overwrite (no automatic declassification unless trusted host code calls `memory_reset_label`), and withhold values on digest/HMAC mismatch, unsigned legacy rows, stripped labels, or commit failure.
@@ -78,12 +78,12 @@ Tested with `google-adk==2.15.1` and `pytest==9.2.0`:
 PYTHONPATH=src pytest -v
 ```
 
-**54 tests** pass (0 failed, 0 skipped):
+**58 tests** pass (0 failed, 0 skipped):
 - **26 unit & CLI tests** (`tests/test_adk_ifc_guard.py`): clean vs. tainted sessions, MCP catch-all, symlink self-tamper escapes, Base64/Hex/Unicode-TAG de-obfuscation, secret egress blocking, signed/forged/expired A2A headers, state-key deletion/rollback/forgery, post-block false-completion vs. honest refusal, malformed `agy` JSON, and a 10-thread SQLite WAL stress test.
 - **17 offline real-ADK integration & callback tests** (`tests/test_adk_real_integration.py`):
   - **4 full `Runner` tests** (deterministic `BaseLlm` + `App` + `Runner` → `AgentTool` → child tool): tainted attack run (child tool body invoked 0 times), clean control run (invoked 1 time), honest child denial propagating to parent via SQLite without English text matching, and `StreamingMode.SSE`.
   - **13 targeted real-ADK callback & concurrency tests**: fresh `State` wrappers, stale same-source token replay, cross-turn persistence, user/session isolation + `:` delimiter-collision safety, scope mismatch rejection, invocation-scoped post-block checks, fresh-child missing-token & present-valid-clean-token rejection via `_parent_invocation_id`, 8-engine concurrent SQLite sequence monotonicity (400/400 distinct seqs), honest hold/question preservation (`"Deployment is on hold."`, `"Was it deployed?"`), `invocation_id`-bound receipt HMACs, fail-closed exception receipt protection, `clear_session` handoff/child-denial cleanup, reverse-order parent call-ID binding, and overlapping parallel `ContextVar` delegation attribution.
-- **11 hardened strict-mode v0.5.0 regression tests** (`tests/test_adk_strict_v05.py`):
+- **15 hardened strict-mode v0.5.0 regression tests** (`tests/test_adk_strict_v05.py`):
   - Real `v0.4.5`-schema fixture DB backward-compatibility verification.
   - Real offline 3-hop `Runner` tests (grandparent → parent → child) where a tainted child returns a neutral summary and both parent and grandparent are labeled and blocked before their next decision; reverse-order siblings with exact `parent_call_id` binding and monotonicity; missing delegation record and injected SQLite commit error preventing publication; all-clean 3-hop control.
   - Least-privilege tool allowlist invocation-counter tests: clean child granted read (`1x`) vs. ungranted export (`0x`), grandchild unable to regain a grant its parent lacks (`0x`), swapped tool object with identical name (`0x`), and failed authorization write leaving mock tool uncalled (`0x`).
