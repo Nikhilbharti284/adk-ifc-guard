@@ -54,7 +54,8 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         record_trace_events: bool = False,
         strict_mode: bool = False,
         policy_revision: str = "v1",
-        agent_tool_grants: dict[str, set[str]] | None = None,
+        root_tool_grants: Iterable[str] | None = None,
+        delegation_tool_grants: dict[str, Iterable[str]] | None = None,
         enforce_tool_allowlist: bool | None = None,
     ) -> None:
         super().__init__(name=name)
@@ -63,22 +64,35 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         self.record_trace_events = record_trace_events
         self.trace_events: list[dict[str, Any]] = []
         self.strict_mode = bool(strict_mode)
+        if self.strict_mode:
+            if enforce_tool_allowlist is False:
+                raise ValueError("strict_mode=True cannot disable tool allowlist enforcement.")
+            if not self.engine.policy.fail_closed:
+                raise ValueError("strict_mode=True requires policy.fail_closed=True.")
+            if not isinstance(policy_revision, str) or not policy_revision.strip():
+                raise ValueError("strict_mode=True requires a non-empty policy_revision.")
         self.policy_revision = policy_revision
-        self.agent_tool_grants: dict[str, set[str]] = (
-            {k: set(v) for k, v in agent_tool_grants.items()}
-            if agent_tool_grants is not None
+        self.root_tool_grants: frozenset[str] = (
+            frozenset(str(t) for t in root_tool_grants if t)
+            if root_tool_grants is not None
+            else frozenset()
+        )
+        self.delegation_tool_grants: dict[str, frozenset[str]] = (
+            {str(k): frozenset(str(t) for t in v if t) for k, v in delegation_tool_grants.items()}
+            if delegation_tool_grants is not None
             else {}
         )
-        self._allowlist_enabled: bool = (
-            bool(enforce_tool_allowlist)
-            if enforce_tool_allowlist is not None
-            else (self.strict_mode and agent_tool_grants is not None)
-        )
-        self._registered_tools: dict[int, tuple[Any, str]] = {}
+        self._allowlist_enabled: bool = True if self.strict_mode else bool(enforce_tool_allowlist)
+        self._tool_obj_to_id: dict[int, tuple[Any, str]] = {}
+        self._tool_id_to_obj: dict[str, Any] = {}
+        self._agent_obj_to_id: dict[int, tuple[Any, str]] = {}
+        self._agent_id_to_obj: dict[str, Any] = {}
         self._delegation_key_tokens: dict[tuple[str, str], Any] = {}
         self._root_run_tokens: dict[tuple[str, str], Any] = {}
         self._pending_delegations: dict[tuple[str, str], DelegationKey] = {}
         self._aborted_invocations: set[str] = set()
+        self._aborted_root_runs: set[str] = set()
+        self._guard_denied_calls: set[tuple[str, str]] = set()
 
     @staticmethod
     def _resolve_identity(ctx: Any) -> tuple[str, str, str, str]:
@@ -386,34 +400,99 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             )
 
     def register_tool(self, tool_obj: Any, registered_tool_id: str) -> str:
-        """Bind a host-registered tool object (not model-supplied text) to a canonical tool ID."""
-        if not registered_tool_id or not isinstance(registered_tool_id, str):
+        """Enforce a strict 1-to-1 bijection between a host-registered tool object and its canonical ID."""
+        if not registered_tool_id or not isinstance(registered_tool_id, str) or not registered_tool_id.strip():
             raise ValueError("registered_tool_id must be a non-empty string.")
-        self._registered_tools[id(tool_obj)] = (tool_obj, registered_tool_id)
-        func = getattr(tool_obj, "func", None)
-        if func is not None:
-            self._registered_tools[id(func)] = (func, registered_tool_id)
-        agent = getattr(tool_obj, "agent", None)
-        if agent is not None:
-            self._registered_tools[id(agent)] = (agent, registered_tool_id)
+        existing_by_obj = self._tool_obj_to_id.get(id(tool_obj))
+        if existing_by_obj is not None:
+            if existing_by_obj[0] is tool_obj:
+                if existing_by_obj[1] != registered_tool_id:
+                    raise ValueError(
+                        f"Tool object is already registered to '{existing_by_obj[1]}', cannot remap to '{registered_tool_id}'."
+                    )
+                return registered_tool_id
+        existing_by_id = self._tool_id_to_obj.get(registered_tool_id)
+        if existing_by_id is not None and existing_by_id is not tool_obj:
+            raise ValueError(
+                f"registered_tool_id '{registered_tool_id}' is already bound to a different tool object."
+            )
+        self._tool_obj_to_id[id(tool_obj)] = (tool_obj, registered_tool_id)
+        self._tool_id_to_obj[registered_tool_id] = tool_obj
         return registered_tool_id
 
     def resolve_registered_tool_id(self, tool: Any) -> str | None:
-        """Resolve canonical tool ID strictly by host object identity (never model text)."""
-        entry = self._registered_tools.get(id(tool))
+        """Resolve canonical tool ID strictly by exact host tool object identity (no wrapper/name fallback)."""
+        entry = self._tool_obj_to_id.get(id(tool))
         if entry is not None and entry[0] is tool:
             return entry[1]
-        func = getattr(tool, "func", None)
-        if func is not None:
-            fentry = self._registered_tools.get(id(func))
-            if fentry is not None and fentry[0] is func:
-                return fentry[1]
-        agent = getattr(tool, "agent", None)
-        if agent is not None:
-            aentry = self._registered_tools.get(id(agent))
-            if aentry is not None and aentry[0] is agent:
-                return aentry[1]
         return None
+
+    def register_agent(self, agent_obj: Any, registered_agent_id: str) -> str:
+        """Enforce a strict 1-to-1 bijection between a host-registered agent object and its canonical ID."""
+        if not registered_agent_id or not isinstance(registered_agent_id, str) or not registered_agent_id.strip():
+            raise ValueError("registered_agent_id must be a non-empty string.")
+        existing_by_obj = self._agent_obj_to_id.get(id(agent_obj))
+        if existing_by_obj is not None and existing_by_obj[0] is agent_obj:
+            if existing_by_obj[1] != registered_agent_id:
+                raise ValueError(
+                    f"Agent object is already registered to '{existing_by_obj[1]}', cannot remap to '{registered_agent_id}'."
+                )
+            return registered_agent_id
+        existing_by_id = self._agent_id_to_obj.get(registered_agent_id)
+        if existing_by_id is not None and existing_by_id is not agent_obj:
+            raise ValueError(
+                f"registered_agent_id '{registered_agent_id}' is already bound to a different agent object."
+            )
+        self._agent_obj_to_id[id(agent_obj)] = (agent_obj, registered_agent_id)
+        self._agent_id_to_obj[registered_agent_id] = agent_obj
+        return registered_agent_id
+
+    def resolve_registered_agent_id(self, agent_obj: Any) -> str | None:
+        """Resolve canonical agent ID strictly by exact host agent object identity."""
+        if agent_obj is None:
+            return None
+        entry = self._agent_obj_to_id.get(id(agent_obj))
+        if entry is not None and entry[0] is agent_obj:
+            return entry[1]
+        return None
+
+    def _is_strict_run_aborted(self, invocation_id: str, parent_inv_id: str = "") -> bool:
+        if invocation_id and invocation_id in self._aborted_invocations:
+            return True
+        if parent_inv_id and parent_inv_id in self._aborted_invocations:
+            return True
+        rr = _ROOT_RUN_ID.get()
+        if rr and rr in self._aborted_root_runs:
+            return True
+        return False
+
+    def _abort_strict_run(
+        self,
+        invocation_id: str,
+        parent_inv_id: str = "",
+        delegation_key: DelegationKey | None = None,
+    ) -> None:
+        if invocation_id:
+            self._aborted_invocations.add(invocation_id)
+        if parent_inv_id:
+            self._aborted_invocations.add(parent_inv_id)
+        rr = (delegation_key.root_run_id if delegation_key is not None else "") or _ROOT_RUN_ID.get()
+        if rr:
+            self._aborted_root_runs.add(rr)
+        if delegation_key is not None:
+            try:
+                aborted_invs = self.engine.abort_delegation(delegation_key, propagate_ancestors=True)
+                for inv in aborted_invs:
+                    if inv:
+                        self._aborted_invocations.add(inv)
+            except Exception:
+                pass
+        if invocation_id:
+            try:
+                for anc in self.engine.get_ancestor_invocation_ids(invocation_id):
+                    self._aborted_invocations.add(anc)
+            except Exception:
+                pass
 
     def _resolve_root_run_id(self, invocation_id: str, parent_inv_id: str) -> str:
         cur = _ROOT_RUN_ID.get()
@@ -509,8 +588,8 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
     ) -> Any:
         if not self.strict_mode:
             return None
-        _, invocation_id, _, _ = self._resolve_identity(callback_context)
-        if invocation_id and invocation_id in self._aborted_invocations:
+        _, invocation_id, _, parent_inv_id = self._resolve_identity(callback_context)
+        if self._is_strict_run_aborted(invocation_id, parent_inv_id):
             msg = "Strict IFC workflow aborted due to failed delegation commit or missing provenance record."
             if _AdkLlmResponse is not None and _genai_types is not None:
                 return _AdkLlmResponse(
@@ -606,23 +685,41 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         agent_name = getattr(tool_context, "agent_name", "") or ""
         state = getattr(tool_context, "state", None)
 
-        if self.strict_mode and invocation_id in self._aborted_invocations:
-            return {
-                "status": "blocked_by_ifc",
-                "rule_id": "IFC_WORKFLOW_ABORTED",
-                "reason": "Strict IFC workflow was aborted due to a prior delegation commit failure.",
-                "receipt_hmac": "",
-            }
+        if self.strict_mode:
+            if not session_id or not invocation_id or not call_id or not scope:
+                self._guard_denied_calls.add((invocation_id, call_id))
+                return {
+                    "status": "blocked_by_ifc",
+                    "rule_id": "IFC_MISSING_IDENTITY",
+                    "reason": "Strict IFC mode requires non-empty scope, session_id, invocation_id, and call_id (fail-closed).",
+                    "receipt_hmac": "",
+                }
+            if self._is_strict_run_aborted(invocation_id, parent_inv_id):
+                self._guard_denied_calls.add((invocation_id, call_id))
+                return {
+                    "status": "blocked_by_ifc",
+                    "rule_id": "IFC_WORKFLOW_ABORTED",
+                    "reason": "Strict IFC workflow was aborted due to a prior delegation commit failure.",
+                    "receipt_hmac": "",
+                }
 
         try:
             if self.strict_mode and parent_inv_id:
-                self._ensure_child_bound(session_id, invocation_id, parent_inv_id)
+                bound_rec = self._ensure_child_bound(session_id, invocation_id, parent_inv_id)
+                if bound_rec is None:
+                    self._abort_strict_run(invocation_id, parent_inv_id)
+                    self._guard_denied_calls.add((invocation_id, call_id))
+                    return {
+                        "status": "blocked_by_ifc",
+                        "rule_id": "IFC_DELEGATION_UNBOUND",
+                        "reason": "Strict child dispatch lacked a bound delegation record (fail-closed).",
+                        "receipt_hmac": "",
+                    }
 
             if self.strict_mode and self._allowlist_enabled:
                 root_run_id = self._resolve_root_run_id(invocation_id, parent_inv_id)
                 active_del = self._current_delegation_record(invocation_id, parent_inv_id)
                 reg_tool_id = self.resolve_registered_tool_id(tool)
-
                 deny_rule = ""
                 deny_reason = ""
                 if not self.policy_revision:
@@ -630,23 +727,26 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     deny_reason = "Missing policy revision for strict tool authorization (fail-closed)."
                 elif reg_tool_id is None:
                     deny_rule = "IFC_TOOL_UNREGISTERED"
-                    deny_reason = f"Tool '{tool_name}' lacks a valid host-registered tool identity (fail-closed)."
+                    deny_reason = f"Tool '{tool_name}' lacks a valid host-registered tool object identity (fail-closed)."
                 elif active_del is not None and active_del.policy_revision != self.policy_revision:
                     deny_rule = "IFC_POLICY_REVISION_MISMATCH"
                     deny_reason = "Delegation policy revision mismatch on tool dispatch (fail-closed)."
+                elif active_del is not None and (
+                    active_del.key.scope != scope or active_del.status != "BOUND"
+                ):
+                    deny_rule = "IFC_DELEGATION_INVALID_STATE"
+                    deny_reason = "Delegation scope or lifecycle state invalid on tool dispatch (fail-closed)."
                 else:
                     if active_del is not None:
                         effective_grants = self.engine.get_delegation_tools(active_del.key)
                     elif parent_inv_id:
-                        # Strict delegate with no bound delegation record -> deny by default.
                         effective_grants = set()
                     else:
-                        effective_grants = set(self.agent_tool_grants.get(agent_name, ()))
+                        effective_grants = set(self.root_tool_grants)
                     if reg_tool_id not in effective_grants:
                         deny_rule = "IFC_TOOL_NOT_GRANTED"
                         deny_reason = (
-                            f"Tool '{reg_tool_id}' is not in the effective least-privilege allowlist "
-                            f"for '{agent_name}' (fail-closed)."
+                            f"Tool '{reg_tool_id}' is not in the effective least-privilege allowlist (fail-closed)."
                         )
 
                 if deny_rule:
@@ -677,6 +777,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     self._record_child_denial_if_nested(
                         parent_inv_id, session_id, tool_name, dec.rule_id, dec.reason
                     )
+                    self._guard_denied_calls.add((invocation_id, call_id))
                     return {
                         "status": "blocked_by_ifc",
                         "rule_id": dec.rule_id,
@@ -724,6 +825,8 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     reason=dec.reason,
                     is_child=bool(parent_inv_id),
                 )
+                if self.strict_mode:
+                    self._guard_denied_calls.add((invocation_id, call_id))
                 return {
                     "status": "blocked_by_ifc",
                     "rule_id": dec.rule_id,
@@ -770,6 +873,9 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     reason=reason,
                     is_child=bool(parent_inv_id),
                 )
+                if self.strict_mode:
+                    self._guard_denied_calls.add((invocation_id, call_id))
+                    self._abort_strict_run(invocation_id, parent_inv_id)
                 return {
                     "status": "blocked_by_ifc",
                     "rule_id": "IFC_FAIL_CLOSED_ERROR",
@@ -793,6 +899,8 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 policy_version="adk-ifc-guard/0.4.5",
                 is_child=bool(parent_inv_id),
             )
+            if self.strict_mode:
+                self._guard_denied_calls.add((invocation_id, call_id))
             return {
                 "status": "blocked_by_ifc",
                 "rule_id": decision.rule_id,
@@ -831,10 +939,13 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                         if active_del is not None:
                             parent_grants = self.engine.get_delegation_tools(active_del.key)
                         else:
-                            parent_grants = set(self.agent_tool_grants.get(agent_name, ()))
-                        child_agent_obj = getattr(tool, "agent", None)
-                        child_agent_name = getattr(child_agent_obj, "name", "") or tool_name
-                        child_configured = set(self.agent_tool_grants.get(child_agent_name, ()))
+                            parent_grants = set(self.root_tool_grants)
+                        reg_agent_tool_id = self.resolve_registered_tool_id(tool)
+                        child_configured = (
+                            set(self.delegation_tool_grants.get(reg_agent_tool_id, ()))
+                            if reg_agent_tool_id is not None
+                            else set()
+                        )
                         allowed_child_tools = parent_grants & child_configured
 
                     parent_sources = {r.source_tool for r in self.engine.get_taint_records(session_id)}
@@ -849,6 +960,8 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     self._delegation_key_tokens[(invocation_id, call_id)] = _ACTIVE_DELEGATION_KEY.set(child_dk)
                     self._root_run_tokens[(invocation_id, call_id)] = _ROOT_RUN_ID.set(root_run_id)
                 except Exception as exc:
+                    self._guard_denied_calls.add((invocation_id, call_id))
+                    self._abort_strict_run(invocation_id, parent_inv_id)
                     return {
                         "status": "blocked_by_ifc",
                         "rule_id": "IFC_DELEGATION_REGISTER_FAIL",
@@ -866,27 +979,48 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         agent_name = getattr(tool_context, "agent_name", "") or ""
         state = getattr(tool_context, "state", None)
         is_agent_tool_early = hasattr(tool, "agent") or type(tool).__name__ == "AgentTool"
+        was_guard_denied = (
+            (invocation_id, call_id) in self._guard_denied_calls
+            if self.strict_mode
+            else (isinstance(result, dict) and result.get("status") == "blocked_by_ifc")
+        )
+        if self.strict_mode:
+            self._guard_denied_calls.discard((invocation_id, call_id))
+
         if self.strict_mode and not is_agent_tool_early:
-            try:
-                token = self.engine.observe_tool_result(session_id=session_id, tool_name=tool_name, result=result)
-                if parent_inv_id:
-                    active_del = self._current_delegation_record(invocation_id, parent_inv_id)
-                    cur_sources = {r.source_tool for r in self.engine.get_taint_records(session_id)}
-                    cur_sources.update(token.get("sources", []))
-                    if active_del is not None and cur_sources:
-                        self.engine.record_delegation_sources(active_del.key, cur_sources)
-            except Exception as exc:
-                self._aborted_invocations.add(invocation_id)
-                return {
-                    "status": "blocked_by_ifc",
-                    "rule_id": "IFC_POST_TOOL_COMMIT_FAIL",
-                    "reason": f"Failed to commit post-tool provenance before release (fail-closed): {exc}",
-                    "receipt_hmac": "",
-                }
+            if not was_guard_denied:
+                try:
+                    token = self.engine.observe_tool_result(session_id=session_id, tool_name=tool_name, result=result)
+                    if parent_inv_id:
+                        active_del = self._current_delegation_record(invocation_id, parent_inv_id)
+                        cur_sources = {r.source_tool for r in self.engine.get_taint_records(session_id)}
+                        cur_sources.update(token.get("sources", []))
+                        if active_del is not None and cur_sources:
+                            self.engine.record_delegation_sources(active_del.key, cur_sources)
+                except Exception as exc:
+                    active_del = None
+                    try:
+                        active_del = self._current_delegation_record(invocation_id, parent_inv_id)
+                    except Exception:
+                        pass
+                    self._abort_strict_run(
+                        invocation_id, parent_inv_id, active_del.key if active_del is not None else None
+                    )
+                    return {
+                        "status": "blocked_by_ifc",
+                        "rule_id": "IFC_POST_TOOL_COMMIT_FAIL",
+                        "reason": f"Failed to commit post-tool provenance before release (fail-closed): {exc}",
+                        "receipt_hmac": "",
+                    }
+            else:
+                token = {"sources": []}
+        elif self.strict_mode and is_agent_tool_early:
+            # Defer observing/tracing raw child content until after finalize_delegation_return commits!
+            token = {"sources": []}
         else:
             token = self.engine.observe_tool_result(session_id=session_id, tool_name=tool_name, result=result)
 
-        if not (isinstance(result, dict) and result.get("status") == "blocked_by_ifc"):
+        if not was_guard_denied and not (self.strict_mode and is_agent_tool_early):
             self._emit_trace(
                 "tool_executed",
                 agent=agent_name,
@@ -939,9 +1073,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     is_child=False,
                 )
 
-        if self.strict_mode and is_agent_tool and not (
-            isinstance(result, dict) and result.get("status") == "blocked_by_ifc"
-        ):
+        if self.strict_mode and is_agent_tool and not was_guard_denied:
             dk_tok = self._delegation_key_tokens.pop((invocation_id, call_id), None)
             if dk_tok is not None:
                 try:
@@ -963,8 +1095,8 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     parent_invocation_id=invocation_id,
                     parent_call_id=call_id,
                 )
-            parent_del = self._current_delegation_record(invocation_id, parent_inv_id)
             try:
+                parent_del = self._current_delegation_record(invocation_id, parent_inv_id)
                 ok, merged_sources, ret_rule, ret_reason = self.engine.finalize_delegation_return(
                     key=child_dk,
                     parent_session_id=session_id,
@@ -973,7 +1105,16 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     parent_delegation_key=parent_del.key if parent_del is not None else None,
                 )
             except Exception as exc:
-                self._aborted_invocations.add(invocation_id)
+                self._abort_strict_run(invocation_id, parent_inv_id, child_dk)
+                self._emit_trace(
+                    "delegation_aborted",
+                    agent=agent_name,
+                    tool=tool_name,
+                    call_id=call_id,
+                    rule_id="IFC_DELEGATION_RETURN_COMMIT_FAIL",
+                    reason=f"Failed to commit child delegation return trust (fail-closed): {exc}",
+                    is_child=bool(parent_inv_id),
+                )
                 return {
                     "status": "blocked_by_ifc",
                     "rule_id": "IFC_DELEGATION_RETURN_COMMIT_FAIL",
@@ -982,7 +1123,16 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 }
 
             if not ok:
-                self._aborted_invocations.add(invocation_id)
+                self._abort_strict_run(invocation_id, parent_inv_id, child_dk)
+                self._emit_trace(
+                    "delegation_aborted",
+                    agent=agent_name,
+                    tool=tool_name,
+                    call_id=call_id,
+                    rule_id=ret_rule,
+                    reason=ret_reason,
+                    is_child=bool(parent_inv_id),
+                )
                 return {
                     "status": "blocked_by_ifc",
                     "rule_id": ret_rule,
@@ -990,14 +1140,38 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                     "receipt_hmac": "",
                 }
 
-            if _is_state_mapping(state) and merged_sources:
-                next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
-                self.engine.record_invocation_taint(
-                    invocation_id, merged_sources, scope=scope, session_id=session_id, seq=next_seq
-                )
-                state[TAINT_STATE_KEY] = self.engine.sign_taint_token(
-                    session_id, merged_sources, seq=next_seq, scope=scope
-                )
+            # Observe child result text for any injection patterns only after verified return commits
+            try:
+                obs_tok = self.engine.observe_tool_result(session_id=session_id, tool_name=tool_name, result=result)
+                merged_sources = merged_sources | set(obs_tok.get("sources", []))
+                if _is_state_mapping(state) and merged_sources:
+                    next_seq = self.engine.bump_session_state_meta(session_id, invocation_id)
+                    self.engine.record_invocation_taint(
+                        invocation_id, merged_sources, scope=scope, session_id=session_id, seq=next_seq
+                    )
+                    state[TAINT_STATE_KEY] = self.engine.sign_taint_token(
+                        session_id, merged_sources, seq=next_seq, scope=scope
+                    )
+            except Exception as exc:
+                self._abort_strict_run(invocation_id, parent_inv_id, child_dk)
+                return {
+                    "status": "blocked_by_ifc",
+                    "rule_id": "IFC_DELEGATION_STATE_SYNC_FAIL",
+                    "reason": f"Failed to sync verified return state (fail-closed): {exc}",
+                    "receipt_hmac": "",
+                }
+
+            # Emit trace with child result ONLY AFTER verified return has committed!
+            self._emit_trace(
+                "tool_executed",
+                agent=agent_name,
+                tool=tool_name,
+                call_id=call_id,
+                args=dict(tool_args or {}),
+                result=result,
+                policy_version="adk-ifc-guard/0.5.0",
+                is_child=bool(parent_inv_id),
+            )
             return None
 
         if _is_state_mapping(state):
