@@ -301,6 +301,15 @@ class MemoryEntry:
     sources: tuple[str, ...] = ()
 
 
+class RunStateError(RuntimeError):
+    """Raised inside atomic SQLite grant/delegation transactions when strict_runs is not ACTIVE for the owner claim."""
+
+    def __init__(self, rule_id: str, reason: str) -> None:
+        super().__init__(reason)
+        self.rule_id = rule_id
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class MemoryReadResult:
     allowed: bool
@@ -451,6 +460,42 @@ class IfcTaintEngine:
                     "parent_call_id TEXT NOT NULL, "
                     "registered_tool_id TEXT NOT NULL, "
                     "PRIMARY KEY (scope, root_run_id, parent_invocation_id, parent_call_id, registered_tool_id))"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS strict_runs ("
+                    "scope TEXT NOT NULL, "
+                    "root_run_id TEXT NOT NULL, "
+                    "status TEXT NOT NULL, "
+                    "reason TEXT NOT NULL DEFAULT '', "
+                    "updated_ts REAL NOT NULL, "
+                    "owner_token TEXT NOT NULL DEFAULT '', "
+                    "PRIMARY KEY (scope, root_run_id))"
+                )
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    sr_cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(strict_runs)").fetchall()
+                    }
+                    if "owner_token" not in sr_cols:
+                        conn.execute(
+                            "ALTER TABLE strict_runs ADD COLUMN owner_token TEXT NOT NULL DEFAULT ''"
+                        )
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS memory_resets ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "scope TEXT NOT NULL, "
+                    "namespace TEXT NOT NULL, "
+                    "key TEXT NOT NULL, "
+                    "version INTEGER NOT NULL, "
+                    "trusted_reason TEXT NOT NULL, "
+                    "ts REAL NOT NULL)"
                 )
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS tool_authorizations ("
@@ -1151,6 +1196,9 @@ class IfcTaintEngine:
         policy_revision: str,
         initial_sources: Iterable[str] = (),
         allowed_tools: Iterable[str] | None = None,
+        tool_auth: dict[str, Any] | None = None,
+        require_active_run: bool = False,
+        owner_token: str = "",
     ) -> DelegationRecord:
         """Atomically register an immutable delegation handoff, initial sources, and least-privilege grants.
 
@@ -1168,6 +1216,8 @@ class IfcTaintEngine:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
+                    if require_active_run:
+                        self._assert_active_run_in_tx(conn, key.scope, key.root_run_id, owner_token)
                     existing = conn.execute(
                         "SELECT parent_session_id, child_session_id, child_invocation_id, policy_revision, status "
                         "FROM delegations WHERE scope = ? AND root_run_id = ? "
@@ -1255,6 +1305,24 @@ class IfcTaintEngine:
                             "(scope, root_run_id, parent_invocation_id, parent_call_id, registered_tool_id) "
                             "VALUES (?, ?, ?, ?, ?)",
                             (key.scope, key.root_run_id, key.parent_invocation_id, key.parent_call_id, tid),
+                        )
+                    if tool_auth is not None:
+                        conn.execute(
+                            "INSERT INTO tool_authorizations "
+                            "(scope, root_run_id, invocation_id, call_id, registered_tool_id, "
+                            "policy_revision, allowed, rule_id, ts) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                str(tool_auth["scope"]),
+                                str(tool_auth["root_run_id"]),
+                                str(tool_auth["invocation_id"]),
+                                str(tool_auth["call_id"]),
+                                str(tool_auth["registered_tool_id"]),
+                                str(tool_auth["policy_revision"]),
+                                int(bool(tool_auth.get("allowed", True))),
+                                str(tool_auth.get("rule_id", "IFC_TOOL_GRANTED")),
+                                now,
+                            ),
                         )
                     conn.execute("COMMIT")
                 except Exception:
@@ -1724,7 +1792,9 @@ class IfcTaintEngine:
             finally:
                 conn.close()
 
-    def abort_delegation(self, key: DelegationKey, propagate_ancestors: bool = True) -> list[str]:
+    def abort_delegation(
+        self, key: DelegationKey, propagate_ancestors: bool = True, reason: str = "delegation_aborted"
+    ) -> list[str]:
         """Checked transition (PENDING/BOUND -> ABORTED) for this delegation, ancestors, and all active edges in root_run_id."""
         now = time.time()
         aborted_invs: list[str] = [key.parent_invocation_id]
@@ -1751,6 +1821,14 @@ class IfcTaintEngine:
                             "WHERE scope = ? AND root_run_id = ? AND status IN ('PENDING', 'BOUND')",
                             (now, key.scope, key.root_run_id),
                         )
+                        if key.scope and key.root_run_id:
+                            conn.execute(
+                                "INSERT INTO strict_runs (scope, root_run_id, status, reason, updated_ts) "
+                                "VALUES (?, ?, 'ABORTED', ?, ?) "
+                                "ON CONFLICT(scope, root_run_id) DO UPDATE SET "
+                                "status = 'ABORTED', reason = excluded.reason, updated_ts = excluded.updated_ts",
+                                (key.scope, key.root_run_id, reason, now),
+                            )
                     else:
                         conn.execute(
                             "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
@@ -1774,8 +1852,268 @@ class IfcTaintEngine:
     # ------------------------------------------------------------------
 
 
-    def abort_run(self, scope: str, root_run_id: str) -> list[str]:
-        """Durably abort all active (PENDING/BOUND) delegations in (scope, root_run_id) without requiring a single edge key."""
+    @staticmethod
+    def _assert_active_run_in_tx(
+        conn: sqlite3.Connection, scope: str, root_run_id: str, owner_token: str = ""
+    ) -> None:
+        """Verify inside an open BEGIN IMMEDIATE write transaction that (scope, root_run_id) is ACTIVE for owner_token."""
+        if not scope or not root_run_id:
+            raise RunStateError(
+                "IFC_RUN_NOT_ACTIVE",
+                "Strict IFC run lacks scope or root_run_id inside authorization transaction (fail-closed).",
+            )
+        row = conn.execute(
+            "SELECT status, owner_token FROM strict_runs WHERE scope = ? AND root_run_id = ?",
+            (scope, root_run_id),
+        ).fetchone()
+        if row is None:
+            raise RunStateError(
+                "IFC_RUN_NOT_ACTIVE",
+                "Strict IFC run has no durable ACTIVE run row (fail-closed).",
+            )
+        st, stored_owner = str(row[0] or ""), str(row[1] or "")
+        if st == "ABORTED":
+            raise RunStateError(
+                "IFC_WORKFLOW_ABORTED",
+                "Strict IFC run is durably ABORTED (fail-closed).",
+            )
+        if st == "COMPLETED":
+            raise RunStateError(
+                "IFC_RUN_COMPLETED",
+                "Strict IFC run is already COMPLETED and cannot be resumed (fail-closed).",
+            )
+        if st != "ACTIVE":
+            raise RunStateError(
+                "IFC_RUN_NOT_ACTIVE",
+                f"Strict IFC run is in non-active state '{st}' (fail-closed).",
+            )
+        if not owner_token or not stored_owner or not hmac.compare_digest(stored_owner, owner_token):
+            raise RunStateError(
+                "IFC_RUN_CLAIM_CONFLICT",
+                "Strict IFC run owner claim mismatch; another run or interrupted process owns this run ID (fail-closed).",
+            )
+
+    def claim_run_active(self, scope: str, root_run_id: str, owner_token: str) -> tuple[bool, str]:
+        """Atomically claim an exclusive single-use ACTIVE row for (scope, root_run_id, owner_token).
+
+        Returns (True, 'ACTIVE') ONLY if this owner_token created the row or already holds the ACTIVE claim.
+        Rejects pre-existing ACTIVE rows owned by a different owner_token (e.g., interrupted process or
+        second Runner instance), terminal COMPLETED/ABORTED rows, or missing rows after insert.
+        """
+        if not scope or not root_run_id or not owner_token:
+            return (False, "MISSING")
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    existing = conn.execute(
+                        "SELECT status, owner_token FROM strict_runs WHERE scope = ? AND root_run_id = ?",
+                        (scope, root_run_id),
+                    ).fetchone()
+                    if existing is not None:
+                        ex_status, ex_owner = str(existing[0] or ""), str(existing[1] or "")
+                        conn.execute("COMMIT")
+                        if ex_status == "ACTIVE" and ex_owner and hmac.compare_digest(ex_owner, owner_token):
+                            return (True, "ACTIVE")
+                        if ex_status == "ACTIVE":
+                            return (False, "ACTIVE_CONFLICT")
+                        return (False, ex_status or "MISSING")
+                    conn.execute(
+                        "INSERT INTO strict_runs (scope, root_run_id, status, reason, updated_ts, owner_token) "
+                        "VALUES (?, ?, 'ACTIVE', '', ?, ?)",
+                        (scope, root_run_id, now, owner_token),
+                    )
+                    verify = conn.execute(
+                        "SELECT status, owner_token FROM strict_runs WHERE scope = ? AND root_run_id = ?",
+                        (scope, root_run_id),
+                    ).fetchone()
+                    if verify is None or str(verify[0]) != "ACTIVE" or not hmac.compare_digest(str(verify[1] or ""), owner_token):
+                        conn.execute("ROLLBACK")
+                        return (False, "MISSING")
+                    conn.execute("COMMIT")
+                    return (True, "ACTIVE")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+
+    def verify_run_claim(self, scope: str, root_run_id: str, owner_token: str) -> tuple[bool, str]:
+        """Verify that (scope, root_run_id) is durably ACTIVE and owned by owner_token (missing fails closed)."""
+        if not scope or not root_run_id:
+            return (False, "MISSING")
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT status, owner_token FROM strict_runs WHERE scope = ? AND root_run_id = ?",
+                    (scope, root_run_id),
+                ).fetchone()
+            finally:
+                conn.close()
+        if row is None:
+            return (False, "MISSING")
+        st, stored_owner = str(row[0] or ""), str(row[1] or "")
+        if st != "ACTIVE":
+            return (False, st or "MISSING")
+        if not owner_token or not stored_owner or not hmac.compare_digest(stored_owner, owner_token):
+            return (False, "OWNER_MISMATCH")
+        return (True, "ACTIVE")
+
+    def record_run_active(self, scope: str, root_run_id: str, owner_token: str = "") -> str:
+        """Record a root run as ACTIVE if absent; never revives terminal runs or defaults missing rows to ACTIVE."""
+        if not scope or not root_run_id:
+            return ""
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO strict_runs (scope, root_run_id, status, reason, updated_ts, owner_token) "
+                        "VALUES (?, ?, 'ACTIVE', '', ?, ?)",
+                        (scope, root_run_id, now, owner_token),
+                    )
+                    row = conn.execute(
+                        "SELECT status FROM strict_runs WHERE scope = ? AND root_run_id = ?",
+                        (scope, root_run_id),
+                    ).fetchone()
+                    conn.execute("COMMIT")
+                    return str(row[0]) if row else ""
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+
+    def complete_run(self, scope: str, root_run_id: str, owner_token: str = "") -> None:
+        """Transition an ACTIVE root run owned by owner_token to COMPLETED; never revives ABORTED or synthesizes missing runs."""
+        if not scope or not root_run_id:
+            return
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if owner_token:
+                        conn.execute(
+                            "UPDATE strict_runs SET status = 'COMPLETED', updated_ts = ? "
+                            "WHERE scope = ? AND root_run_id = ? AND status = 'ACTIVE' AND owner_token = ?",
+                            (now, scope, root_run_id, owner_token),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE strict_runs SET status = 'COMPLETED', updated_ts = ? "
+                            "WHERE scope = ? AND root_run_id = ? AND status = 'ACTIVE'",
+                            (now, scope, root_run_id),
+                        )
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+
+    def get_run_state(self, scope: str, root_run_id: str) -> str | None:
+        """Return durable run status ('ACTIVE', 'COMPLETED', 'ABORTED') or None."""
+        if not scope or not root_run_id:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT status FROM strict_runs WHERE scope = ? AND root_run_id = ?",
+                    (scope, root_run_id),
+                ).fetchone()
+            finally:
+                conn.close()
+        return str(row[0]) if row else None
+
+    def abort_claimed_run(
+        self,
+        scope: str,
+        root_run_id: str,
+        owner_token: str,
+        reason: str = "run_aborted",
+    ) -> tuple[bool, list[str]]:
+        """Owner-only SQLite lifecycle abort: transitions ACTIVE -> ABORTED ONLY if owner_token matches.
+
+        Separate from trusted administrative abort_run(); a rejected contender or wrong owner_token
+        cannot modify an active owner's row or delegations.
+        """
+        if not scope or not root_run_id or not owner_token:
+            return (False, [])
+        now = time.time()
+        aborted_invs: list[str] = []
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT status, owner_token, reason FROM strict_runs WHERE scope = ? AND root_run_id = ?",
+                        (scope, root_run_id),
+                    ).fetchone()
+                    if row is None:
+                        conn.execute("ROLLBACK")
+                        return (False, [])
+                    st, stored_owner, existing_reason = str(row[0] or ""), str(row[1] or ""), str(row[2] or "")
+                    if not stored_owner or not hmac.compare_digest(stored_owner, owner_token):
+                        conn.execute("ROLLBACK")
+                        return (False, [])
+                    if st not in ("ACTIVE", "ABORTED"):
+                        conn.execute("ROLLBACK")
+                        return (False, [])
+                    rows = conn.execute(
+                        "SELECT parent_invocation_id, child_invocation_id FROM delegations "
+                        "WHERE scope = ? AND root_run_id = ? AND status IN ('PENDING', 'BOUND')",
+                        (scope, root_run_id),
+                    ).fetchall()
+                    for pinv, cinv in rows:
+                        if pinv and str(pinv) not in aborted_invs:
+                            aborted_invs.append(str(pinv))
+                        if cinv and str(cinv) not in aborted_invs:
+                            aborted_invs.append(str(cinv))
+                    conn.execute(
+                        "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
+                        "WHERE scope = ? AND root_run_id = ? AND status IN ('PENDING', 'BOUND')",
+                        (now, scope, root_run_id),
+                    )
+                    next_reason = reason if (st == "ACTIVE" or existing_reason in ("", "strict_abort")) else existing_reason
+                    cur = conn.execute(
+                        "UPDATE strict_runs SET status = 'ABORTED', reason = ?, updated_ts = ? "
+                        "WHERE scope = ? AND root_run_id = ? AND status IN ('ACTIVE', 'ABORTED') AND owner_token = ?",
+                        (next_reason, now, scope, root_run_id, owner_token),
+                    )
+                    if cur.rowcount != 1:
+                        conn.execute("ROLLBACK")
+                        return (False, [])
+                    conn.execute("COMMIT")
+                    return (True, aborted_invs)
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+
+    def abort_run(self, scope: str, root_run_id: str, reason: str = "run_aborted") -> list[str]:
+        """Trusted administrative / cross-instance durable abort for (scope, root_run_id) and its active delegations."""
         if not scope or not root_run_id:
             return []
         now = time.time()
@@ -1799,6 +2137,13 @@ class IfcTaintEngine:
                         "UPDATE delegations SET status = 'ABORTED', updated_ts = ? "
                         "WHERE scope = ? AND root_run_id = ? AND status IN ('PENDING', 'BOUND')",
                         (now, scope, root_run_id),
+                    )
+                    conn.execute(
+                        "INSERT INTO strict_runs (scope, root_run_id, status, reason, updated_ts) "
+                        "VALUES (?, ?, 'ABORTED', ?, ?) "
+                        "ON CONFLICT(scope, root_run_id) DO UPDATE SET "
+                        "status = 'ABORTED', reason = excluded.reason, updated_ts = excluded.updated_ts",
+                        (scope, root_run_id, reason, now),
                     )
                     conn.execute("COMMIT")
                 except Exception:
@@ -1834,13 +2179,18 @@ class IfcTaintEngine:
         policy_revision: str,
         allowed: bool,
         rule_id: str,
+        *,
+        require_active_run: bool = False,
+        owner_token: str = "",
     ) -> None:
-        """Atomically persist a scoped tool authorization record without holding locks across execution."""
+        """Atomically persist a scoped tool authorization record; when require_active_run=True, verifies ACTIVE+owner inside the same write tx."""
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
+                    if require_active_run:
+                        self._assert_active_run_in_tx(conn, scope, root_run_id, owner_token)
                     conn.execute(
                         "INSERT INTO tool_authorizations "
                         "(scope, root_run_id, invocation_id, call_id, registered_tool_id, "
@@ -1910,6 +2260,7 @@ class IfcTaintEngine:
         writer_session_id: str,
         writer_sources: Iterable[str] = (),
         carry_forward: bool = True,
+        reset_audit_reason: str | None = None,
     ) -> MemoryEntry:
         """Atomically write a versioned payload, HMAC-authenticated metadata, and monotonic labels in one transaction."""
         if not scope or not namespace or not key:
@@ -1990,6 +2341,16 @@ class IfcTaintEngine:
                             "INSERT INTO memory_sources (scope, namespace, key, version, source_id) "
                             "VALUES (?, ?, ?, ?, ?)",
                             (scope, namespace, key, next_version, src),
+                        )
+                    if reset_audit_reason is not None:
+                        if writer_session_id != "__trusted_host_reset__" or carry_forward:
+                            raise ValueError(
+                                "reset_audit_reason is only permitted for trusted host label resets."
+                            )
+                        conn.execute(
+                            "INSERT INTO memory_resets (scope, namespace, key, version, trusted_reason, ts) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (scope, namespace, key, next_version, reset_audit_reason, now),
                         )
                     conn.execute("COMMIT")
                 except Exception:
@@ -2189,9 +2550,10 @@ class IfcTaintEngine:
         payload: Any,
         trusted_reason: str = "explicit_host_reset",
     ) -> MemoryEntry:
-        """Explicit trusted host-only declassification that writes a clean, HMAC-authenticated new version."""
+        """Explicit trusted host-only declassification that atomically commits clean version, HMAC, and audit reason."""
         if not trusted_reason or not trusted_reason.strip():
             raise ValueError("Explicit trusted_reason is required for host label reset.")
+        reason_clean = trusted_reason.strip()
         return self.memory_write(
             scope=scope,
             namespace=namespace,
@@ -2200,4 +2562,19 @@ class IfcTaintEngine:
             writer_session_id="__trusted_host_reset__",
             writer_sources=(),
             carry_forward=False,
+            reset_audit_reason=reason_clean,
         )
+
+    def get_memory_resets(self, scope: str, namespace: str, key: str) -> list[dict[str, Any]]:
+        """Return durable host reset audit records for (scope, namespace, key)."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT version, trusted_reason, ts FROM memory_resets "
+                    "WHERE scope = ? AND namespace = ? AND key = ? ORDER BY id ASC",
+                    (scope, namespace, key),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [{"version": int(r[0]), "trusted_reason": str(r[1]), "ts": float(r[2])} for r in rows]

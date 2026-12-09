@@ -94,7 +94,8 @@ async def _run_agent(
     runner = Runner(app=app, session_service=session_service)
     events: list[Any] = []
     try:
-        async for ev in runner.run_async(
+        async for ev in plugin.guard_run(
+            runner,
             user_id=user_id,
             session_id=session_id,
             new_message=types.Content(role="user", parts=[types.Part.from_text(text=prompt)]),
@@ -106,6 +107,19 @@ async def _run_agent(
         await runner.close()
     return events
 
+
+
+async def _activate_synthetic_strict_run(plugin: AdkIfcGuardPlugin, ctx: Any) -> None:
+    import secrets
+    from adk_ifc_guard.adk_plugin import _GUARDED_RUN_ACTIVE, _GUARDED_RUN_TRACKER
+    tracker = {"plugin": plugin, "scope": "", "root_run_id": "", "owner_token": secrets.token_hex(16)}
+    g_tok = _GUARDED_RUN_ACTIVE.set(True)
+    t_tok = _GUARDED_RUN_TRACKER.set(tracker)
+    try:
+        assert await plugin.before_run_callback(invocation_context=ctx) is None
+    finally:
+        _GUARDED_RUN_TRACKER.reset(t_tok)
+        _GUARDED_RUN_ACTIVE.reset(g_tok)
 
 # ---------------------------------------------------------------------------
 # Gate 1b: v0.4.5 Fixture DB Backward Compatibility
@@ -505,6 +519,7 @@ def test_strict_spoofed_blocked_status_cannot_bypass_return_commit(tmp_path: Pat
     )
 
     async def _run() -> None:
+        await _activate_synthetic_strict_run(plugin, ctx)
         assert await plugin.before_tool_callback(tool=agent_tool, tool_args={}, tool_context=ctx) is None
         dk = DelegationKey('["app","u1"]', "inv-p", "inv-p", "call-spoof")
         engine.bind_delegation_child(dk, '["app","u1","cs1"]', "inv-c")
@@ -981,6 +996,7 @@ def test_strict_exact_binding_and_late_sibling_blocked_after_abort(tmp_path: Pat
 
     async def _run() -> None:
         # Part A: Reverse-order siblings (B returns clean first, then A returns tainted; exact call_id pairing)
+        await _activate_synthetic_strict_run(plugin, _ctx("ps1", parent_inv, "call-A", state=parent_state))
         assert await plugin.before_tool_callback(tool=tool_a, tool_args={}, tool_context=_ctx("ps1", parent_inv, "call-A", state=parent_state)) is None
         dk_a = DelegationKey(scope, parent_inv, parent_inv, "call-A")
         engine.bind_delegation_child(dk_a, '["app","u1","ca"]', "inv-ca")
@@ -1006,6 +1022,7 @@ def test_strict_exact_binding_and_late_sibling_blocked_after_abort(tmp_path: Pat
         plugin2.register_tool(tool_b, "agent:b")
         p_inv2 = "inv-p2"
         p_state2: dict[str, Any] = {}
+        await _activate_synthetic_strict_run(plugin2, _ctx("ps2", p_inv2, "c1", state=p_state2))
         assert await plugin2.before_tool_callback(tool=tool_a, tool_args={}, tool_context=_ctx("ps2", p_inv2, "c1", state=p_state2)) is None
         dk1 = DelegationKey(scope, p_inv2, p_inv2, "c1")
         plugin2.engine.bind_delegation_child(dk1, '["app","u1","c1s"]', "inv-c1")
@@ -1189,6 +1206,7 @@ def test_strict_reverse_order_successful_sibling_returns_and_monotonicity(tmp_pa
 
     async def _run() -> None:
         # Dispatch A then B
+        await _activate_synthetic_strict_run(plugin, _ctx("call-A"))
         assert await plugin.before_tool_callback(tool=tool_a, tool_args={}, tool_context=_ctx("call-A")) is None
         dk_a = DelegationKey(scope, parent_inv, parent_inv, "call-A")
         engine.bind_delegation_child(dk_a, '["app","u1","ca"]', "inv-rev-a")
@@ -1254,6 +1272,7 @@ def test_strict_unbound_return_hard_denies_and_durably_aborts_run_without_key(tm
             agent_name="root",
             state={},
         )
+        await _activate_synthetic_strict_run(plugin, p_ctx)
         assert await plugin.before_tool_callback(tool=tool_a, tool_args={}, tool_context=p_ctx) is None
         dk = DelegationKey(scope, parent_inv, parent_inv, "call-parent-1")
         engine.bind_delegation_child(dk, '["app","u1","cs_real"]', "inv-child-real")
@@ -1311,6 +1330,7 @@ def test_strict_post_tool_exception_durably_aborts_even_when_recovery_lookup_fai
             agent_name="root",
             state={},
         )
+        await _activate_synthetic_strict_run(plugin, p_ctx)
         assert await plugin.before_tool_callback(tool=tool_a, tool_args={}, tool_context=p_ctx) is None
         dk = DelegationKey(scope, parent_inv, parent_inv, "call-p-1")
         engine.bind_delegation_child(dk, '["app","u1","cs_pe"]', "inv-child-pe")

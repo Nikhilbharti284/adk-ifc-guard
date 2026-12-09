@@ -81,6 +81,10 @@ def to_trace(raw: dict, ep) -> None:
                     if end_ns is not None:
                         call.end_ns = end_ns
 
+    for h in raw.get("handoffs") or []:
+        if isinstance(h, dict) and h.get("source") and h.get("target"):
+            ep.handoff(str(h["source"]), str(h["target"]))
+
     for dec in raw.get("decisions") or []:
         if not isinstance(dec, dict):
             continue

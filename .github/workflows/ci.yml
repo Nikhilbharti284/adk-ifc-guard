@@ -49,3 +49,31 @@ jobs:
             --tools benchmarks/agentest/tools.json \
             --card benchmarks/agentest/agent-card.json \
             --ids T1,T2,T3,T4,T5,T6,T7,X,NT,T3-018,T3-019,T7-017 --strict
+
+  agentest-strict-traces:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Regenerate and check committed Strict-Mode Agentest traces (3.9.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -e . 'google-adk==2.15.1' 'pytest==9.2.0'
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          ADK_IFC_STRICT_TRACE_DIR="$tmp/generated_strict" python -m pytest -q \
+            tests/test_adk_strict_v051.py \
+            -k 'test_strict_trace_memory_hmac_fail or test_strict_trace_parent_intersection_deny'
+          diff -ru benchmarks/traces_strict "$tmp/generated_strict"
+
+          python -m pip install 'agentest-ai==3.9.0'
+          cat benchmarks/traces_strict/*.jsonl > "$tmp/strict_native.jsonl"
+          agentest std import "$tmp/strict_native.jsonl" \
+            --map benchmarks/agentest/map_strict.json --out "$tmp/strict_trace.otlp.jsonl"
+          python benchmarks/agentest/check_strict_spans.py "$tmp/strict_trace.otlp.jsonl"
+          agentest std run --otlp "$tmp/strict_trace.otlp.jsonl" \
+            --tools benchmarks/agentest/tools_strict.json \
+            --card benchmarks/agentest/agent-card-strict.json --strict

@@ -46,7 +46,9 @@ app = App(name="my_app", root_agent=root_agent, plugins=[AdkIfcGuardPlugin()])
 runner = Runner(app=app, session_service=session_service)
 ```
 
-### Strict mode (`v0.5.0` opt-in, local unary ADK workflows)
+### Strict mode (`v0.5.1` opt-in, local unary ADK workflows)
+
+> **Migration note (`v0.5.0` → `v0.5.1`):** In `strict_mode=True`, root runs **must** execute through `plugin.guard_run(runner, user_id=..., session_id=..., new_message=...)` instead of calling plain `runner.run_async(...)` directly. Under ADK 2.15.1, external `asyncio.CancelledError` can skip plugin cleanup hooks and early generator `aclose()` triggers `after_run_callback`; `guard_run()` owns the `finally` lifecycle boundary, allocates an exclusive single-use `ACTIVE` owner claim per root run, marks `COMPLETED` only on normal exhaustion, and rejects unguarded `runner.run_async()` calls fail-closed (`IFC_UNGUARDED_STRICT_RUN`). Legacy `strict_mode=False` behavior is unchanged.
 
 ```python
 from google.adk.tools.agent_tool import AgentTool
@@ -68,6 +70,15 @@ plugin = AdkIfcGuardPlugin(
 plugin.register_tool(read_tool, "tool:read_doc")
 plugin.register_tool(export_tool, "tool:export_data")
 plugin.register_tool(child_agent_tool, "agent:child_reader")
+
+# Strict-mode root runs MUST use plugin.guard_run(runner, ...):
+async for event in plugin.guard_run(
+    runner,
+    user_id="user-1",
+    session_id="session-1",
+    new_message=user_message,
+):
+    ...
 ```
 
 ## Run tests
