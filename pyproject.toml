@@ -1,16 +1,35 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "adk-ifc-guard"
-version = "0.5.1"
-description = "Zero-dependency deterministic Information-Flow Control (IFC) taint-tracking firewall for Google ADK (google/adk-python), A2A sub-agents, and Google Antigravity CLI (agy)."
+version = "0.5.2"
+description = "Zero-dependency deterministic Information-Flow Control (IFC) taint-tracking plugin for Google ADK (google/adk-python), AgentTool sub-agent handoffs, and Google Antigravity CLI (agy)."
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{name = "Nikhil Bharti"}]
+keywords = ["google-adk", "ai-security", "prompt-injection", "taint-tracking", "information-flow-control", "agents"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Security",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Nikhilbharti284/adk-ifc-guard"
+Source = "https://github.com/Nikhilbharti284/adk-ifc-guard"
+Issues = "https://github.com/Nikhilbharti284/adk-ifc-guard/issues"
+Releases = "https://github.com/Nikhilbharti284/adk-ifc-guard/releases"
 
 [project.optional-dependencies]
 adk = ["google-adk>=2.15.0"]
