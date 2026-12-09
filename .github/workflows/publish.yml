@@ -1,0 +1,145 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'v0.5.1' || github.ref }}
+
+      - name: Verify exact SHA and version match
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            expected="0d45dc11093ea549438851b8dc48d96b855fa323"
+            actual="$(git rev-parse HEAD)"
+            if [ "$actual" != "$expected" ]; then
+              echo "Expected v0.5.1 SHA $expected, got $actual" >&2
+              exit 1
+            fi
+            echo "Verified exact v0.5.1 SHA: $actual"
+          else
+            tag_ver="${GITHUB_REF_NAME#v}"
+            pkg_ver="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+            if [ "$tag_ver" != "$pkg_ver" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match pyproject.toml version $pkg_ver" >&2
+              exit 1
+            fi
+            echo "Verified tag $GITHUB_REF_NAME matches version $pkg_ver"
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel + twine strict check
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade build twine
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Clean-venv wheel smoke test (import + strict IFC_PLUGIN_NOT_REGISTERED)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          wheel="$(realpath dist/adk_ifc_guard-*.whl)"
+          expected_ver="$(python -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+
+          python -m venv "$tmp/smoke"
+          cd "$tmp"
+          unset PYTHONPATH
+          py="$tmp/smoke/bin/python"
+
+          "$py" -m pip install --no-deps "$wheel"
+          "$py" - "$expected_ver" << 'PY'
+          import sys, adk_ifc_guard
+          from importlib.metadata import version
+          assert version("adk-ifc-guard") == sys.argv[1]
+          print("Wheel import OK:", adk_ifc_guard.__file__)
+          PY
+
+          "$py" -m pip install "${wheel}[adk]" 'google-adk==2.15.1'
+          "$py" -m pip check
+          "$py" << 'PY'
+          import asyncio, tempfile
+          from pathlib import Path
+          from google.adk.agents import LlmAgent
+          from google.adk.apps import App
+          from google.adk.runners import Runner
+          from google.adk.sessions import InMemorySessionService
+          from google.genai import types
+          from adk_ifc_guard import AdkIfcGuardPlugin, IfcTaintEngine
+
+          async def main():
+              with tempfile.TemporaryDirectory() as td:
+                  engine = IfcTaintEngine(db_path=str(Path(td) / "smoke.sqlite3"))
+                  plugin = AdkIfcGuardPlugin(
+                      engine=engine,
+                      strict_mode=True,
+                      policy_revision="wheel-smoke",
+                      root_tool_grants=set(),
+                  )
+                  ss = InMemorySessionService()
+                  await ss.create_session(app_name="smoke_app", user_id="u1", session_id="s1")
+                  agent = LlmAgent(name="smoke_agent", model="gemini-2.0-flash")
+                  runner = Runner(
+                      app=App(name="smoke_app", root_agent=agent, plugins=[]),
+                      session_service=ss,
+                  )
+                  gen = plugin.guard_run(
+                      runner,
+                      user_id="u1",
+                      session_id="s1",
+                      new_message=types.Content(role="user", parts=[types.Part.from_text(text="hi")]),
+                  )
+                  try:
+                      await gen.__anext__()
+                      raise AssertionError("Expected IFC_PLUGIN_NOT_REGISTERED")
+                  except RuntimeError as exc:
+                      assert str(exc).startswith("IFC_PLUGIN_NOT_REGISTERED:"), f"Unexpected: {exc}"
+                      print("Strict wheel smoke OK:", exc)
+
+          asyncio.run(main())
+          PY
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/adk-ifc-guard
+    permissions:
+      id-token: write
+    steps:
+      - name: Download dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
