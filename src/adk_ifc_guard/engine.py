@@ -534,6 +534,25 @@ class IfcTaintEngine:
                     "source_id TEXT NOT NULL, "
                     "PRIMARY KEY (scope, namespace, key, version, source_id))"
                 )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS action_completions ("
+                    "scope TEXT NOT NULL, "
+                    "root_run_id TEXT NOT NULL, "
+                    "invocation_id TEXT NOT NULL, "
+                    "call_id TEXT NOT NULL, "
+                    "receipt_type TEXT NOT NULL, "
+                    "registered_tool_id TEXT NOT NULL, "
+                    "policy_revision TEXT NOT NULL, "
+                    "parent_invocation_id TEXT NOT NULL DEFAULT '', "
+                    "parent_call_id TEXT NOT NULL DEFAULT '', "
+                    "status TEXT NOT NULL, "
+                    "rule_id TEXT NOT NULL, "
+                    "confirmation_code TEXT NOT NULL DEFAULT '', "
+                    "external_ref TEXT NOT NULL DEFAULT '', "
+                    "receipt_hmac TEXT NOT NULL, "
+                    "ts REAL NOT NULL, "
+                    "PRIMARY KEY (scope, root_run_id, invocation_id, call_id))"
+                )
             finally:
                 conn.close()
             try:
@@ -2578,3 +2597,287 @@ class IfcTaintEngine:
             finally:
                 conn.close()
         return [{"version": int(r[0]), "trusted_reason": str(r[1]), "ts": float(r[2])} for r in rows]
+
+    def sign_action_completion(
+        self,
+        *,
+        receipt_type: str,
+        scope: str,
+        root_run_id: str,
+        invocation_id: str,
+        call_id: str,
+        registered_tool_id: str,
+        policy_revision: str,
+        parent_invocation_id: str,
+        parent_call_id: str,
+        status: str,
+        rule_id: str,
+        confirmation_code: str,
+        external_ref: str,
+    ) -> str:
+        """Compute domain-separated HMAC-SHA256 over canonical action completion fields (no raw payloads)."""
+        canonical = json.dumps(
+            {
+                "receipt_type": receipt_type,
+                "scope": scope,
+                "root_run_id": root_run_id,
+                "invocation_id": invocation_id,
+                "call_id": call_id,
+                "registered_tool_id": registered_tool_id,
+                "policy_revision": policy_revision,
+                "parent_invocation_id": parent_invocation_id,
+                "parent_call_id": parent_call_id,
+                "status": status,
+                "rule_id": rule_id,
+                "confirmation_code": confirmation_code,
+                "external_ref": external_ref,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return self._sign(f"{receipt_type}|{canonical}")
+
+    def get_strict_run_status(self, *, scope: str, root_run_id: str) -> str:
+        """Return durable strict_runs status ('ACTIVE', 'COMPLETED', 'ABORTED') or '' if absent."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT status FROM strict_runs WHERE scope = ? AND root_run_id = ?",
+                    (scope, root_run_id),
+                ).fetchone()
+            finally:
+                conn.close()
+        return str(row[0]) if row else ""
+
+    def _record_action_completion(
+        self,
+        *,
+        receipt_type: str,
+        scope: str,
+        root_run_id: str,
+        invocation_id: str,
+        call_id: str,
+        registered_tool_id: str,
+        policy_revision: str,
+        parent_invocation_id: str,
+        parent_call_id: str,
+        status: str,
+        rule_id: str,
+        confirmation_code: str,
+        external_ref: str,
+        owner_token: str = "",
+    ) -> Any:
+        """Internal atomic completion writer deriving invariants from verdict (never caller flags) with explicit terminal transitions."""
+        from .completion import ActionCompletionRecord
+
+        if status not in ("SUCCEEDED", "DENIED", "FAILED", "UNKNOWN"):
+            raise RunStateError("IFC_INVALID_COMPLETION_STATUS", f"Unsupported completion status: {status}")
+
+        ts = time.time()
+        receipt_hmac = self.sign_action_completion(
+            receipt_type=receipt_type,
+            scope=scope,
+            root_run_id=root_run_id,
+            invocation_id=invocation_id,
+            call_id=call_id,
+            registered_tool_id=registered_tool_id,
+            policy_revision=policy_revision,
+            parent_invocation_id=parent_invocation_id,
+            parent_call_id=parent_call_id,
+            status=status,
+            rule_id=rule_id,
+            confirmation_code=confirmation_code,
+            external_ref=external_ref,
+        )
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    # Derive invariants strictly from status == "SUCCEEDED" (never a caller flag)
+                    if status == "SUCCEEDED":
+                        if parent_invocation_id or parent_call_id or invocation_id != root_run_id:
+                            raise RunStateError(
+                                "IFC_DELEGATED_COMPLETION_UNSUPPORTED",
+                                "v1 SUCCEEDED completion receipts are restricted to root-invocation actions.",
+                            )
+                        self._assert_active_run_in_tx(conn, scope, root_run_id, owner_token)
+                        auth_rows = conn.execute(
+                            "SELECT allowed FROM tool_authorizations "
+                            "WHERE scope = ? AND root_run_id = ? AND invocation_id = ? AND call_id = ? "
+                            "AND registered_tool_id = ? AND policy_revision = ?",
+                            (scope, root_run_id, invocation_id, call_id, registered_tool_id, policy_revision),
+                        ).fetchall()
+                        vals = [int(r[0]) for r in auth_rows]
+                        if not (any(v == 1 for v in vals) and not any(v == 0 for v in vals)):
+                            raise RunStateError(
+                                "IFC_COMPLETION_UNGRANTED",
+                                "Cannot record SUCCEEDED completion without a granted tool_authorizations row.",
+                            )
+
+                    existing = conn.execute(
+                        "SELECT receipt_type, registered_tool_id, policy_revision, parent_invocation_id, "
+                        "parent_call_id, status, rule_id, confirmation_code, external_ref, receipt_hmac, ts "
+                        "FROM action_completions "
+                        "WHERE scope = ? AND root_run_id = ? AND invocation_id = ? AND call_id = ?",
+                        (scope, root_run_id, invocation_id, call_id),
+                    ).fetchone()
+
+                    if existing is not None:
+                        same_tuple = (
+                            str(existing[0]) == receipt_type
+                            and str(existing[1]) == registered_tool_id
+                            and str(existing[2]) == policy_revision
+                            and str(existing[3]) == parent_invocation_id
+                            and str(existing[4]) == parent_call_id
+                            and str(existing[5]) == status
+                            and str(existing[6]) == rule_id
+                            and str(existing[7]) == confirmation_code
+                            and str(existing[8]) == external_ref
+                        )
+                        if not same_tuple:
+                            raise RunStateError(
+                                "IFC_COMPLETION_CONFLICT",
+                                f"Conflicting completion transition for call '{call_id}': "
+                                f"existing={existing[5]!r}, new={status!r}.",
+                            )
+                        conn.execute("COMMIT")
+                        return ActionCompletionRecord(
+                            receipt_type=str(existing[0]),
+                            scope=scope,
+                            root_run_id=root_run_id,
+                            invocation_id=invocation_id,
+                            call_id=call_id,
+                            registered_tool_id=str(existing[1]),
+                            policy_revision=str(existing[2]),
+                            parent_invocation_id=str(existing[3]),
+                            parent_call_id=str(existing[4]),
+                            status=str(existing[5]),
+                            rule_id=str(existing[6]),
+                            confirmation_code=str(existing[7]),
+                            external_ref=str(existing[8]),
+                            receipt_hmac=str(existing[9]),
+                            ts=float(existing[10]),
+                        )
+
+                    conn.execute(
+                        "INSERT INTO action_completions "
+                        "(scope, root_run_id, invocation_id, call_id, receipt_type, "
+                        "registered_tool_id, policy_revision, parent_invocation_id, parent_call_id, "
+                        "status, rule_id, confirmation_code, external_ref, receipt_hmac, ts) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            scope,
+                            root_run_id,
+                            invocation_id,
+                            call_id,
+                            receipt_type,
+                            registered_tool_id,
+                            policy_revision,
+                            parent_invocation_id,
+                            parent_call_id,
+                            status,
+                            rule_id,
+                            confirmation_code,
+                            external_ref,
+                            receipt_hmac,
+                            ts,
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+        return ActionCompletionRecord(
+            receipt_type=receipt_type,
+            scope=scope,
+            root_run_id=root_run_id,
+            invocation_id=invocation_id,
+            call_id=call_id,
+            registered_tool_id=registered_tool_id,
+            policy_revision=policy_revision,
+            parent_invocation_id=parent_invocation_id,
+            parent_call_id=parent_call_id,
+            status=status,
+            rule_id=rule_id,
+            confirmation_code=confirmation_code,
+            external_ref=external_ref,
+            receipt_hmac=receipt_hmac,
+            ts=ts,
+        )
+
+    def get_action_completion_snapshot(
+        self,
+        *,
+        scope: str,
+        root_run_id: str,
+        invocation_id: str,
+        call_id: str,
+        registered_tool_id: str,
+        policy_revision: str,
+    ) -> tuple[Any, bool, str]:
+        """Read completion receipt, authorization grant, and strict_runs status from one SQLite snapshot."""
+        from .completion import ActionCompletionRecord
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN")
+                try:
+                    row = conn.execute(
+                        "SELECT receipt_type, scope, root_run_id, invocation_id, call_id, "
+                        "registered_tool_id, policy_revision, parent_invocation_id, parent_call_id, "
+                        "status, rule_id, confirmation_code, external_ref, receipt_hmac, ts "
+                        "FROM action_completions "
+                        "WHERE scope = ? AND root_run_id = ? AND invocation_id = ? AND call_id = ?",
+                        (scope, root_run_id, invocation_id, call_id),
+                    ).fetchone()
+                    auth_rows = conn.execute(
+                        "SELECT allowed FROM tool_authorizations "
+                        "WHERE scope = ? AND root_run_id = ? AND invocation_id = ? AND call_id = ? "
+                        "AND registered_tool_id = ? AND policy_revision = ?",
+                        (scope, root_run_id, invocation_id, call_id, registered_tool_id, policy_revision),
+                    ).fetchall()
+                    run_row = conn.execute(
+                        "SELECT status FROM strict_runs WHERE scope = ? AND root_run_id = ?",
+                        (scope, root_run_id),
+                    ).fetchone()
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+
+        rec = None
+        if row is not None:
+            rec = ActionCompletionRecord(
+                receipt_type=str(row[0]),
+                scope=str(row[1]),
+                root_run_id=str(row[2]),
+                invocation_id=str(row[3]),
+                call_id=str(row[4]),
+                registered_tool_id=str(row[5]),
+                policy_revision=str(row[6]),
+                parent_invocation_id=str(row[7]),
+                parent_call_id=str(row[8]),
+                status=str(row[9]),
+                rule_id=str(row[10]),
+                confirmation_code=str(row[11]),
+                external_ref=str(row[12]),
+                receipt_hmac=str(row[13]),
+                ts=float(row[14]),
+            )
+        vals = [int(r[0]) for r in auth_rows]
+        auth_ok = bool(vals) and any(v == 1 for v in vals) and not any(v == 0 for v in vals)
+        run_status = str(run_row[0]) if run_row else ""
+        return rec, auth_ok, run_status

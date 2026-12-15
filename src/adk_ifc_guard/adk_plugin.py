@@ -62,6 +62,7 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         root_tool_grants: Iterable[str] | None = None,
         delegation_tool_grants: dict[str, Iterable[str]] | None = None,
         enforce_tool_allowlist: bool | None = None,
+        completion_adapter: Any = None,
     ) -> None:
         super().__init__(name=name)
         self.engine = engine or IfcTaintEngine(policy=policy)
@@ -106,6 +107,9 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
         self._storage_abort_errors: list[dict[str, Any]] = []
         self._delegation_meta: dict[DelegationKey, tuple[str, frozenset[str], frozenset[str]]] = {}
         self._run_owner_tokens: dict[str, str] = {}
+        self.completion_adapter: Any = completion_adapter
+        self.last_strict_run_id: str = ''
+        self.last_strict_scope: str = ''
 
     @staticmethod
     def _extract_raw_identity(ctx: Any) -> tuple[str, str, str, str, str]:
@@ -852,6 +856,10 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
             claimed = tracker.get("claimed_run")
             if isinstance(claimed, tuple) and len(claimed) == 3:
                 sc, rr, claimed_tok = claimed
+                if rr:
+                    self.last_strict_run_id = rr
+                if sc:
+                    self.last_strict_scope = sc
                 if self.strict_mode and sc and rr and claimed_tok:
                     if completed_normally:
                         if not self._is_strict_run_aborted(rr, "", scope=sc):
@@ -1376,6 +1384,19 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                         policy_version="adk-ifc-guard/0.5.1",
                         is_child=bool(parent_inv_id),
                     )
+                    if self.completion_adapter is not None and not parent_inv_id:
+                        try:
+                            self.completion_adapter.record_denial(
+                                scope=scope,
+                                root_run_id=root_run_id,
+                                invocation_id=invocation_id,
+                                call_id=call_id,
+                                registered_tool_id=reg_tool_id or "",
+                                policy_revision=self.policy_revision or "",
+                                rule_id=dec.rule_id,
+                            )
+                        except Exception:
+                            pass
                     self._guard_denied_calls.add((invocation_id, call_id))
                     return {
                         "status": "blocked_by_ifc",
@@ -1487,6 +1508,20 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 is_child=bool(parent_inv_id),
             )
             if self.strict_mode:
+                if self.completion_adapter is not None and not parent_inv_id:
+                    try:
+                        _rr = self._resolve_root_run_id(invocation_id, parent_inv_id)
+                        self.completion_adapter.record_denial(
+                            scope=scope,
+                            root_run_id=_rr,
+                            invocation_id=invocation_id,
+                            call_id=call_id,
+                            registered_tool_id=self.resolve_registered_tool_id(tool) or "",
+                            policy_revision=self.policy_revision or "",
+                            rule_id=decision.rule_id,
+                        )
+                    except Exception:
+                        pass
                 self._guard_denied_calls.add((invocation_id, call_id))
             return {
                 "status": "blocked_by_ifc",
@@ -1683,6 +1718,19 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                         cur_sources.update(token.get("sources", []))
                         if cur_sources:
                             self.engine.record_delegation_sources(active_del.key, cur_sources)
+                    if self.completion_adapter is not None and not parent_inv_id:
+                        _rr = self._resolve_root_run_id(invocation_id, parent_inv_id)
+                        _reg_id = self.resolve_registered_tool_id(tool) or ""
+                        self.completion_adapter.record_post_tool(
+                            scope=scope,
+                            root_run_id=_rr,
+                            invocation_id=invocation_id,
+                            call_id=call_id,
+                            registered_tool_id=_reg_id,
+                            policy_revision=self.policy_revision or "",
+                            raw_result=result,
+                            owner_token=self._run_owner_tokens.get(_rr, ""),
+                        )
                 except Exception as exc:
                     # Record in-process stop AND durable run-scoped abort FIRST before any fallible recovery lookup!
                     self._abort_strict_run(invocation_id, parent_inv_id, scope=scope)
@@ -1923,6 +1971,20 @@ class AdkIfcGuardPlugin(_AdkBasePlugin):
                 )
                 if active_del is not None:
                     self._abort_strict_run(invocation_id, parent_inv_id, active_del.key, scope=scope)
+            except Exception:
+                pass
+        if self.completion_adapter is not None and not parent_inv_id:
+            try:
+                _rr = self._resolve_root_run_id(invocation_id, parent_inv_id)
+                self.completion_adapter.record_tool_error(
+                    scope=scope,
+                    root_run_id=_rr,
+                    invocation_id=invocation_id,
+                    call_id=call_id,
+                    registered_tool_id=self.resolve_registered_tool_id(tool) or "",
+                    policy_revision=self.policy_revision or "",
+                    error_type=type(error).__name__,
+                )
             except Exception:
                 pass
         return None
