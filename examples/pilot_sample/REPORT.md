@@ -13,9 +13,12 @@ PYTHONPATH=src python -m pytest -v examples/pilot_sample/test_pilot_sample.py
 
 ## Expected vs. Observed Results (Actual Run)
 
-- **Baseline commit:** `main` at `5b27ffe` (`adk-ifc-guard` v0.5.2 runtime untouched)
+- **Merged commit:** `main` at `eaff099` (PR #4; baseline `5b27ffe` runtime untouched)
+- **Green Python 3.12 CI runs:**
+  - Sample PR #4 (`examples/pilot-sample`): [GitHub Actions Run #49571695561](https://github.com/Nikhilbharti284/adk-ifc-guard/actions/runs/49571695561)
+  - Merged `main` (`eaff099`): [GitHub Actions Run #49572499300](https://github.com/Nikhilbharti284/adk-ifc-guard/actions/runs/49572499300)
+  - Latest `main` (`030d2af`, with PR #5): [GitHub Actions Run #49572512419](https://github.com/Nikhilbharti284/adk-ifc-guard/actions/runs/49572512419)
 - **Local verification environment:** Python 3.11.2, `google-adk==2.15.1`, `pytest==9.2.0` (`3 passed`)
-- **Latest green `main` CI run (Python 3.12, `5b27ffe`):** [GitHub Actions Run #49551293108](https://github.com/Nikhilbharti284/adk-ifc-guard/actions/runs/49551293108) *(runs existing 79 pytest checks, quickstart smoke test, and Agentest 3.8.0/3.9.0 gates; this sample PR branch has not yet been pushed to CI)*
 
 | Check | Verification Layer | Expected | Observed | Status |
 |---|---|---|---|---|
