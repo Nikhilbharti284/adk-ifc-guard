@@ -20,6 +20,13 @@ jobs:
           python -m pip install -e . 'google-adk==2.15.1' 'pytest==9.2.0'
           PYTHONPATH=src python -m pytest -v
           git diff --exit-code benchmarks/traces
+      - name: Run offline strict quickstart smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          python examples/quickstart_strict.py
+          status="$(git status --porcelain --untracked-files=all)"
+          test -z "$status"
 
   agentest-traces:
     runs-on: ubuntu-latest
