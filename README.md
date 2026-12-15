@@ -122,7 +122,8 @@ If your team runs Google ADK multi-agent workflows and wants deterministic offli
   3. The normal allowed path passes.
 - **Deliverable:** A portable offline test bundle plus a short results note you can run in your own CI.
 - **Boundaries:** No production access, no live APIs, and no sales calls.
-- **Public proof:** [GitHub Actions CI](https://github.com/Nikhilbharti284/adk-ifc-guard/actions/workflows/ci.yml) and [PyPI package (`adk-ifc-guard`)](https://pypi.org/project/adk-ifc-guard/).
+- **Synthetic sample delivery (not a customer audit):** [`examples/pilot_sample/REPORT.md`](examples/pilot_sample/REPORT.md) (`PYTHONPATH=src python -m pytest -v examples/pilot_sample/test_pilot_sample.py`).
+- **Public proof:** [Green `main` baseline (`5b27ffe`) CI Run #49551293108](https://github.com/Nikhilbharti284/adk-ifc-guard/actions/runs/49551293108), [GitHub Actions CI](https://github.com/Nikhilbharti284/adk-ifc-guard/actions/workflows/ci.yml), and [PyPI package (`adk-ifc-guard`)](https://pypi.org/project/adk-ifc-guard/).
 - **How to start:** Send the ADK version, one workflow, the tool action you want covered, and a synthetic input. No credentials or customer data.
 
 ## Features
