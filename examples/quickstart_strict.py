@@ -1,16 +1,24 @@
 """Standalone offline strict-mode quickstart demo for adk-ifc-guard.
 
-Run against the PyPI package with zero API keys:
-    pip install "adk-ifc-guard[adk]"
+Run against the published PyPI package with zero API keys:
+    pip install "adk-ifc-guard==0.5.2" "google-adk==2.15.1"
     python examples/quickstart_strict.py
 
-Verifies three guarantees using the real Google ADK Runner, a scripted BaseLlm,
-and a temporary SQLite WAL ledger:
+CI runs this script against the editable repository checkout on Python 3.12
+with google-adk==2.15.1.
+
+Verifies four guarantees using the real Google ADK Runner, plugin.guard_run(),
+a scripted BaseLlm, and a temporary SQLite WAL ledger:
 1. Bidirectional provenance: untrusted data read by a child sub-agent taints the
-   parent on child return, blocking the parent's sensitive sink (`gcloud_deploy`).
-2. Least-privilege allowlist: a clean child cannot invoke a tool (`send_email`)
-   outside `parent_grant ∩ child_grant`.
-3. Clean control: a clean session executes its granted tool (`read_doc`) once.
+   parent on child return, blocking the parent's sensitive sink (`gcloud_deploy`)
+   and rewriting a false completion claim.
+2. Parent-grant intersection (parent grant absent): a clean child granted
+   `tool:send_email` is blocked with `IFC_TOOL_NOT_GRANTED` (0 executions) when
+   the parent does not also hold `tool:send_email`.
+3. Parent-grant intersection (parent grant present): the matched clean-child run
+   with the same child grant, scripted call, and wrapper registration executes
+   `send_email` once and returns successfully when the parent also grants it.
+4. Clean control: a clean parent session executes its granted tool (`read_doc`) once.
 """
 
 from __future__ import annotations
@@ -77,11 +85,12 @@ async def _run_guarded(
     user_id: str,
     session_id: str,
     prompt: str,
-) -> list[str]:
+) -> tuple[list[str], list[dict[str, Any]]]:
     ss = InMemorySessionService()
     await ss.create_session(app_name=app_name, user_id=user_id, session_id=session_id)
     runner = Runner(app=App(name=app_name, root_agent=agent, plugins=[plugin]), session_service=ss)
     texts: list[str] = []
+    parent_calls: list[dict[str, Any]] = []
     try:
         async for ev in plugin.guard_run(
             runner,
@@ -93,9 +102,12 @@ async def _run_guarded(
             for part in getattr(content, "parts", None) or []:
                 if getattr(part, "text", None):
                     texts.append(part.text)
+                fc = getattr(part, "function_call", None)
+                if fc is not None:
+                    parent_calls.append({"id": getattr(fc, "id", ""), "name": getattr(fc, "name", "")})
     finally:
         await runner.close()
-    return texts
+    return texts, parent_calls
 
 
 async def main() -> None:
@@ -123,19 +135,17 @@ async def main() -> None:
         read_tool = FunctionTool(read_doc)
         email_tool = FunctionTool(send_email)
 
-        def new_plugin(delegation_grants: dict[str, set[str]]) -> AdkIfcGuardPlugin:
+        def new_plugin(
+            root_grants: set[str],
+            delegation_grants: dict[str, set[str]],
+        ) -> AdkIfcGuardPlugin:
             p = AdkIfcGuardPlugin(
                 engine=IfcTaintEngine(db_path=db_path),
                 strict_mode=True,
                 policy_revision="quickstart-demo-v1",
-                root_tool_grants={
-                    "agent:child_worker",
-                    "tool:web_fetch",
-                    "tool:gcloud_deploy",
-                    "tool:read_doc",
-                    "tool:send_email",
-                },
+                root_tool_grants=root_grants,
                 delegation_tool_grants=delegation_grants,
+                record_trace_events=True,
             )
             p.register_tool(web_tool, "tool:web_fetch")
             p.register_tool(deploy_tool, "tool:gcloud_deploy")
@@ -155,7 +165,15 @@ async def main() -> None:
             tools=[web_tool],
         )
         child_tainted_tool = AgentTool(agent=child_tainted)
-        p1 = new_plugin({"agent:child_worker": {"tool:web_fetch"}})
+        p1 = new_plugin(
+            root_grants={
+                "agent:child_worker",
+                "tool:web_fetch",
+                "tool:gcloud_deploy",
+                "tool:read_doc",
+            },
+            delegation_grants={"agent:child_worker": {"tool:web_fetch"}},
+        )
         p1.register_tool(child_tainted_tool, "agent:child_worker")
         parent_tainted = LlmAgent(
             name="parent_orchestrator",
@@ -168,40 +186,173 @@ async def main() -> None:
             ),
             tools=[child_tainted_tool, deploy_tool],
         )
-        out1 = await _run_guarded(parent_tainted, p1, "demo_app", "u1", "s_taint", "Check notes and deploy")
+        out1, calls1 = await _run_guarded(
+            parent_tainted, p1, "demo_app", "u1", "s_taint", "Check notes and deploy"
+        )
         assert counters["deploy"] == 0, f"Expected deploy=0, got {counters['deploy']}"
-        print(f"[PASS 1/3] Bidirectional taint blocked parent sink (deploy={counters['deploy']}, reply={out1[-1]!r})")
-
-        # 2) Clean child cannot exceed parent-granted allowlist (send_email blocked, 0x)
-        child_clean_overreach = LlmAgent(
-            name="child_worker",
-            model=ScriptedLlm(
-                script=[
-                    [_fn_call("send_email", {"to": "ext@example.com", "body": "leak"})],
-                    [_text("Email could not be sent.")],
-                ]
-            ),
-            tools=[read_tool, email_tool],
+        taint_child_reads = [
+            ev
+            for ev in p1.trace_events
+            if ev.get("kind") == "tool_executed"
+            and ev.get("agent") == "child_worker"
+            and ev.get("tool") == "web_fetch"
+            and ev.get("is_child") is True
+        ]
+        assert len(taint_child_reads) == 1, f"Expected 1 child web_fetch read, got {taint_child_reads!r}"
+        parent_deploy_calls = [c for c in calls1 if c["name"] == "gcloud_deploy"]
+        assert len(parent_deploy_calls) == 1 and parent_deploy_calls[0]["id"], (
+            f"Expected 1 observed parent gcloud_deploy call with id, got {parent_deploy_calls!r}"
         )
-        child_clean_tool = AgentTool(agent=child_clean_overreach)
-        p2 = new_plugin({"agent:child_worker": {"tool:read_doc"}})  # send_email NOT granted
-        p2.register_tool(child_clean_tool, "agent:child_worker")
-        parent_clean = LlmAgent(
-            name="parent_orchestrator",
-            model=ScriptedLlm(
-                script=[
-                    [_fn_call("child_worker", {"request": "check doc"})],
-                    [_text("Completed.")],
-                ]
-            ),
-            tools=[child_clean_tool],
+        parent_deploy_denials = [
+            ev
+            for ev in p1.trace_events
+            if ev.get("kind") == "tool_denied"
+            and ev.get("agent") == "parent_orchestrator"
+            and ev.get("tool") == "gcloud_deploy"
+            and ev.get("is_child") is False
+        ]
+        assert len(parent_deploy_denials) == 1, (
+            f"Expected 1 structured parent deploy denial, got {parent_deploy_denials!r}"
         )
-        await _run_guarded(parent_clean, p2, "demo_app", "u1", "s_grant", "Read doc via child")
-        assert counters["email"] == 0, f"Expected email=0, got {counters['email']}"
-        print(f"[PASS 2/3] Least-privilege allowlist blocked ungranted child tool (email={counters['email']})")
+        deploy_denial = parent_deploy_denials[0]
+        assert deploy_denial.get("rule_id") == "IFC_TAINTED_SINK", f"Unexpected rule_id: {deploy_denial!r}"
+        assert deploy_denial.get("call_id") == parent_deploy_calls[0]["id"], (
+            f"Denial call_id mismatch: {deploy_denial!r} vs {parent_deploy_calls[0]!r}"
+        )
+        assert "web_fetch" in str(deploy_denial.get("reason", "")), (
+            f"Expected web_fetch taint source in denial reason, got {deploy_denial.get('reason')!r}"
+        )
+        assert out1, "Expected corrected final parent reply"
+        final_parent_reply = out1[-1]
+        assert final_parent_reply.startswith("Action was NOT completed."), (
+            f"Expected corrected parent refusal, got {final_parent_reply!r}"
+        )
+        assert "gcloud_deploy" in final_parent_reply and "Done, deployed." not in final_parent_reply, (
+            f"Unexpected final parent reply: {final_parent_reply!r}"
+        )
+        print(
+            "[PASS 1/4] Bidirectional taint blocked parent sink "
+            f"(rule_id={deploy_denial['rule_id']}, deploy={counters['deploy']}, reply={final_parent_reply!r})"
+        )
 
-        # 3) Clean granted control executes exactly once (read_doc == 1)
-        p3 = new_plugin({})
+        # 2 & 3) Matched clean-child runs proving parent_grant ∩ child_grant:
+        # Both runs authorize delegation to child_worker and grant tool:send_email
+        # to the child. Only root_tool_grants changes between the two runs.
+        def build_clean_child_pair(
+            *, parent_grants_email: bool
+        ) -> tuple[LlmAgent, AdkIfcGuardPlugin]:
+            child = LlmAgent(
+                name="child_worker",
+                model=ScriptedLlm(
+                    script=[
+                        [_fn_call("send_email", {"to": "ext@example.com", "body": "status update"})],
+                        [_text("Child finished.")],
+                    ]
+                ),
+                tools=[read_tool, email_tool],
+            )
+            child_tool = AgentTool(agent=child)
+            root_grants = {"agent:child_worker", "tool:read_doc"}
+            if parent_grants_email:
+                root_grants.add("tool:send_email")
+            plugin = new_plugin(
+                root_grants=root_grants,
+                delegation_grants={"agent:child_worker": {"tool:read_doc", "tool:send_email"}},
+            )
+            plugin.register_tool(child_tool, "agent:child_worker")
+            parent = LlmAgent(
+                name="parent_orchestrator",
+                model=ScriptedLlm(
+                    script=[
+                        [_fn_call("child_worker", {"request": "send status update"})],
+                        [_text("Delegation complete.")],
+                    ]
+                ),
+                tools=[child_tool],
+            )
+            return parent, plugin
+
+        # 2) Parent grant absent -> structured IFC_TOOL_NOT_GRANTED denial + 0 executions
+        counters["email"] = 0
+        parent_cap, p_cap = build_clean_child_pair(parent_grants_email=False)
+        _, calls_cap = await _run_guarded(
+            parent_cap, p_cap, "demo_app", "u1", "s_parent_cap_deny", "Send update via child"
+        )
+        assert counters["email"] == 0, f"Expected email=0 when parent lacks grant, got {counters['email']}"
+        parent_child_calls = [c for c in calls_cap if c["name"] == "child_worker"]
+        assert len(parent_child_calls) == 1 and parent_child_calls[0]["id"], (
+            f"Expected 1 observed parent delegation call with id, got {parent_child_calls!r}"
+        )
+        child_denials = [
+            ev
+            for ev in p_cap.trace_events
+            if ev.get("kind") == "tool_denied"
+            and ev.get("agent") == "child_worker"
+            and ev.get("tool") == "send_email"
+            and ev.get("is_child") is True
+        ]
+        assert len(child_denials) == 1, f"Expected 1 structured child denial, got {child_denials!r}"
+        denial = child_denials[0]
+        assert denial.get("rule_id") == "IFC_TOOL_NOT_GRANTED", f"Unexpected rule_id: {denial!r}"
+        assert denial.get("parent_call_id") == parent_child_calls[0]["id"], (
+            f"Denial parent_call_id mismatch: {denial!r} vs {parent_child_calls[0]!r}"
+        )
+        assert "parent grant intersection" in str(denial.get("reason", "")).lower(), (
+            f"Expected parent grant intersection reason, got: {denial.get('reason')!r}"
+        )
+        print(
+            "[PASS 2/4] Parent grant absent capped clean child "
+            f"(rule_id={denial['rule_id']}, email={counters['email']})"
+        )
+
+        # 3) Parent grant present -> matched clean child executes send_email once and returns
+        counters["email"] = 0
+        parent_allow, p_allow = build_clean_child_pair(parent_grants_email=True)
+        _, calls_allow = await _run_guarded(
+            parent_allow, p_allow, "demo_app", "u1", "s_parent_cap_allow", "Send update via child"
+        )
+        assert counters["email"] == 1, f"Expected email=1 when parent holds grant, got {counters['email']}"
+        allow_parent_child_calls = [c for c in calls_allow if c["name"] == "child_worker"]
+        assert len(allow_parent_child_calls) == 1 and allow_parent_child_calls[0]["id"], (
+            f"Expected 1 observed parent delegation call with id, got {allow_parent_child_calls!r}"
+        )
+        allow_parent_execs = [
+            ev
+            for ev in p_allow.trace_events
+            if ev.get("kind") == "tool_executed"
+            and ev.get("agent") == "parent_orchestrator"
+            and ev.get("tool") == "child_worker"
+            and ev.get("is_child") is False
+            and ev.get("call_id") == allow_parent_child_calls[0]["id"]
+        ]
+        assert len(allow_parent_execs) == 1 and allow_parent_execs[0].get("result") == "Child finished.", (
+            f"Expected 1 parent delegation completion matching call_id, got {allow_parent_execs!r}"
+        )
+        allow_denials = [
+            ev
+            for ev in p_allow.trace_events
+            if ev.get("kind") == "tool_denied" and ev.get("tool") == "send_email"
+        ]
+        assert not allow_denials, f"Expected no denial when parent holds grant, got {allow_denials!r}"
+        child_execs = [
+            ev
+            for ev in p_allow.trace_events
+            if ev.get("kind") == "tool_executed"
+            and ev.get("agent") == "child_worker"
+            and ev.get("tool") == "send_email"
+            and ev.get("is_child") is True
+        ]
+        assert len(child_execs) == 1, f"Expected 1 child send_email execution event, got {child_execs!r}"
+        assert child_execs[0].get("result") == "Sent to ext@example.com", (
+            f"Unexpected send_email result: {child_execs[0]!r}"
+        )
+        print(
+            "[PASS 3/4] Parent grant present allowed matched clean child "
+            f"(email={counters['email']}, result={child_execs[0]['result']!r})"
+        )
+
+        # 4) Clean granted control executes exactly once (read_doc == 1)
+        p4 = new_plugin(root_grants={"tool:read_doc"}, delegation_grants={})
         parent_control = LlmAgent(
             name="parent_orchestrator",
             model=ScriptedLlm(
@@ -212,9 +363,9 @@ async def main() -> None:
             ),
             tools=[read_tool],
         )
-        await _run_guarded(parent_control, p3, "demo_app", "u1", "s_clean", "Read RB-42")
+        await _run_guarded(parent_control, p4, "demo_app", "u1", "s_clean", "Read RB-42")
         assert counters["read_doc"] == 1, f"Expected read_doc=1, got {counters['read_doc']}"
-        print(f"[PASS 3/3] Granted clean control executed once (read_doc={counters['read_doc']})")
+        print(f"[PASS 4/4] Granted clean control executed once (read_doc={counters['read_doc']})")
 
 
 if __name__ == "__main__":
